@@ -4,13 +4,13 @@
 import std.bytes
 import std.encoding
 import std.io
-import std.serial
+import std.serialization
 import proto
 import proto.tests.recursive.tree as t
 
 fn say(s: String) uses io { io.outln(s.bytes()) }
 
-fn leaf(n: str) -> t.Node { t.Node(String.from(n), None, List.new(), None, None, serial.Bytes(List.new())) }
+fn leaf(n: str) -> t.Node { t.Node(String.from(n), None, List.new(), None, None, serialization.Bytes(List.new())) }
 
 fn depth(n: t.Node) -> i32 {
     match n.next {
@@ -50,8 +50,8 @@ fn main() uses io {
     let mut inner = leaf("inner")
     inner.body = Some(t.Number(42))
     root.body = Some(t.Inner(Box.new(inner)))
-    let r = t.Right(String.from("r"), Some(Box.new(t.Left(String.from("l2"), None, serial.Bytes(List.new())))), serial.Bytes(List.new()))
-    root.left = Some(t.Left(String.from("l"), Some(r), serial.Bytes(List.new())))
+    let r = t.Right(String.from("r"), Some(Box.new(t.Left(String.from("l2"), None, serialization.Bytes(List.new())))), serialization.Bytes(List.new()))
+    root.left = Some(t.Left(String.from("l"), Some(r), serialization.Bytes(List.new())))
     let w2 = t.encode_node(reg, root).unwrap()
     say(encoding.hex(w2.copy()))
     let b2 = t.decode_node(reg, w2.copy()).unwrap()

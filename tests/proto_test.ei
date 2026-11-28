@@ -5,11 +5,11 @@ import core.sys
 import std.bytes
 import std.encoding
 import std.io
-import std.serial
+import std.serialization
 import proto
 
 @[derive(Serialize, Deserialize)]
-type Inner = { n: i32, @[serial(default)] unknown_fields: serial.Bytes }
+type Inner = { n: i32, @[serialization(default)] unknown_fields: serialization.Bytes }
 
 @[derive(Serialize, Deserialize)]
 type Shape = | Circle(value: i32) | Name(value: String) | Box(value: Inner)
@@ -28,7 +28,7 @@ type Person = {
     sf64: i64,
     d: f64,
     fl: f64,
-    data: serial.Bytes,
+    data: serialization.Bytes,
     tags: List[String],
     nums: List[i32],
     raw: List[u64],
@@ -38,7 +38,7 @@ type Person = {
     scores: Map[String, i32],
     byid: Map[String, Inner],
     shape: Option[Shape],
-    @[serial(default)] unknown_fields: serial.Bytes,
+    @[serialization(default)] unknown_fields: serialization.Bytes,
 }
 
 fn say(s: String) uses io { io.outln(s.bytes()) }
@@ -93,7 +93,7 @@ fn reg() -> proto.Registry {
 }
 
 fn empty_person() -> Person {
-    Person(String.from(""), 0, String.from(""), false, 0, 0, 0, 0, 0, 0, 0.0, 0.0, serial.Bytes(List.new()), List.new(), List.new(), List.new(), List.new(), None, None, Map.new(), Map.new(), None, serial.Bytes(List.new()))
+    Person(String.from(""), 0, String.from(""), false, 0, 0, 0, 0, 0, 0, 0.0, 0.0, serialization.Bytes(List.new()), List.new(), List.new(), List.new(), List.new(), None, None, Map.new(), Map.new(), None, serialization.Bytes(List.new()))
 }
 
 fn main() uses io {
@@ -141,16 +141,16 @@ fn main() uses io {
     q.sf64 = -9
     q.d = 2.5
     q.fl = 1.5
-    q.data = serial.Bytes(unhex("00ff10"))
+    q.data = serialization.Bytes(unhex("00ff10"))
     q.tags = List[String.from("a"), String.from("bc")]
     q.nums = List[1 as i32, -1, 300]
     q.raw = List[7 as u64, 8]
-    q.inners = List[Inner(1, serial.Bytes(List.new())), Inner(0, serial.Bytes(List.new()))]
-    q.inner = Some(Inner(0, serial.Bytes(List.new())))
+    q.inners = List[Inner(1, serialization.Bytes(List.new())), Inner(0, serialization.Bytes(List.new()))]
+    q.inner = Some(Inner(0, serialization.Bytes(List.new())))
     q.opt = Some(0)
     q.scores.insert(String.from("k"), 5)
-    q.byid.insert(String.from("-7"), Inner(9, serial.Bytes(List.new())))
-    q.shape = Some(Box(Inner(4, serial.Bytes(List.new()))))
+    q.byid.insert(String.from("-7"), Inner(9, serialization.Bytes(List.new())))
+    q.shape = Some(Box(Inner(4, serialization.Bytes(List.new()))))
     let wire = proto.encode(r, "t.Person", q).unwrap()
     say(hx(wire))
     let q2 = proto.decode[Person](r, "t.Person", wire).unwrap()
@@ -199,7 +199,7 @@ fn main() uses io {
     for bad in List["0a", "0a05616263", "0aff", "0a02ff00", "0000", "0b", "0c", "08", "0d010203", "090102", "7a0180"] {
         match proto.decode[Person](r, "t.Person", unhex(bad)) {
             Ok(x) => { say(cat("  accepted ", String.from(bad))) }
-            Err(e) => { say(cat("  ", String.from_bytes(serial.error_text(e)).unwrap())) }
+            Err(e) => { say(cat("  ", String.from_bytes(serialization.error_text(e)).unwrap())) }
         }
     }
 }

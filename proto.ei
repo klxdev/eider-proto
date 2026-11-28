@@ -1,10 +1,10 @@
-//! proto: Protocol Buffers (proto3) as a `std/serial` format. The wire format (varints and zigzag, fixed32/64,
+//! proto: Protocol Buffers (proto3) as a `std/serialization` format. The wire format (varints and zigzag, fixed32/64,
 //! length-delimited fields, packed repeated fields, maps, oneofs, enums, nested messages), unknown fields kept
 //! through a decode and an encode, and typed access: a record type that is `Serialize` / `Deserialize` goes to
 //! bytes with `proto.encode(registry, "pkg.Message", value)` and comes back with `proto.decode(registry,
 //! "pkg.Message", bytes)`. Pure Eider; no capability. It depends on nothing: no HTTP, no RPC.
 //!
-//! The data model of `std/serial` has names, and protobuf has numbers, so a message's shape comes from a
+//! The data model of `std/serialization` has names, and protobuf has numbers, so a message's shape comes from a
 //! `Registry` (the numbered fields of each message, by full name). The generator (`proto/gen`) writes the Eider types
 //! (`@[derive(Serialize, Deserialize)]`) and the function that builds their registry from `.proto` files; a registry
 //! can also be built by hand (`message`, `field`, ...).
@@ -22,7 +22,7 @@
 //! `false`); a oneof is an `Option` of an enum whose variants each hold one `value`; an enum field is an `i32`, so
 //! an unknown value survives; `float` is an f64 in Eider and 4 bytes on the wire. A decoder fills every absent field with
 //! its default, and what it does not know (a field number outside the schema, or a wire type that does not match
-//! the declared one) is kept verbatim in `unknown_fields` (a `serial.Bytes`) and written back by the encoder, so a
+//! the declared one) is kept verbatim in `unknown_fields` (a `serialization.Bytes`) and written back by the encoder, so a
 //! message passes through a program that knows only part of it unchanged. Merging follows the spec: a later scalar
 //! replaces an earlier one, repeated fields append, two encodings of a message field are merged.
 //!
@@ -32,7 +32,7 @@
 
 import std.bytes
 import std.math
-import std.serial
+import std.serialization
 import std.strings
 import std.utf8
 
@@ -306,59 +306,59 @@ pub type Limits = { max_depth: usize, max_bytes: usize, max_elements: usize }
 
 pub fn limits() -> Limits { Limits(64, 67108864, 1000000) }
 
-fn err(why: str) -> serial.Error { serial.error(why) }
+fn err(why: str) -> serialization.Error { serialization.error(why) }
 
-fn err_at(path: List[u8], why: String) -> serial.Error { serial.error_at(path, why.bytes()) }
+fn err_at(path: List[u8], why: String) -> serialization.Error { serialization.error_at(path, why.bytes()) }
 
 fn name_str(b: List[u8]) -> String { utf8.lossy(b.copy()) }
 
-// ---- encoding: a serial.Value and a schema to bytes ----
+// ---- encoding: a serialization.Value and a schema to bytes ----
 
-fn find_entry(es: List[serial.Entry], name: List[u8]) -> Option[serial.Value] {
+fn find_entry(es: List[serialization.Entry], name: List[u8]) -> Option[serialization.Value] {
     for e in es {
         if bytes.eq(e.key, name) { return Some(e.value) }
     }
     None
 }
 
-fn as_i64(v: serial.Value) -> Option[i64] {
+fn as_i64(v: serialization.Value) -> Option[i64] {
     match v {
-        serial.VInt(n) => Some(n)
-        serial.VUint(u) => { if u > 9223372036854775807 { None } else { Some(u as i64) } }
+        serialization.VInt(n) => Some(n)
+        serialization.VUint(u) => { if u > 9223372036854775807 { None } else { Some(u as i64) } }
         _ => None
     }
 }
 
-fn as_u64(v: serial.Value) -> Option[u64] {
+fn as_u64(v: serialization.Value) -> Option[u64] {
     match v {
-        serial.VUint(u) => Some(u)
-        serial.VInt(n) => { if n < 0 { None } else { Some(n as u64) } }
+        serialization.VUint(u) => Some(u)
+        serialization.VInt(n) => { if n < 0 { None } else { Some(n as u64) } }
         _ => None
     }
 }
 
 /// Whether `v` is what a reader fills in for an absent field of `kind` (and so is not written in proto3).
-fn is_default(kind: i32, v: serial.Value) -> bool {
+fn is_default(kind: i32, v: serialization.Value) -> bool {
     match v {
-        serial.VNull => true
-        serial.VBool(b) => !b
-        serial.VInt(n) => n == 0
-        serial.VUint(u) => u == 0
-        serial.VFloat(f) => f.to_bits() == 0
-        serial.VStr(s) => s.len() == 0
-        serial.VBytes(s) => s.len() == 0
+        serialization.VNull => true
+        serialization.VBool(b) => !b
+        serialization.VInt(n) => n == 0
+        serialization.VUint(u) => u == 0
+        serialization.VFloat(f) => f.to_bits() == 0
+        serialization.VStr(s) => s.len() == 0
+        serialization.VBytes(s) => s.len() == 0
         _ => false
     }
 }
 
-fn bad_value(path: List[u8], kind: i32, what: str) -> serial.Error {
+fn bad_value(path: List[u8], kind: i32, what: str) -> serialization.Error {
     let mut m = String.from("expected ")
     m.push_str(what)
     err_at(path, m)
 }
 
 /// The payload of one scalar (without its tag) as `kind` writes it.
-fn put_scalar(inout out: List[u8], kind: i32, v: serial.Value, path: List[u8]) -> Result[(), serial.Error] {
+fn put_scalar(inout out: List[u8], kind: i32, v: serialization.Value, path: List[u8]) -> Result[(), serialization.Error] {
     if kind == INT32 || kind == ENUM || kind == INT64 || kind == SINT32 || kind == SINT64 || kind == SFIXED32 || kind == SFIXED64 {
         let n = match as_i64(v) {
             Some(x) => x
@@ -397,16 +397,16 @@ fn put_scalar(inout out: List[u8], kind: i32, v: serial.Value, path: List[u8]) -
     }
     if kind == BOOL {
         match v {
-            serial.VBool(b) => { out.push(if b { 1 } else { 0 }) }
+            serialization.VBool(b) => { out.push(if b { 1 } else { 0 }) }
             _ => { return Err(bad_value(path, kind, "a boolean")) }
         }
         return Ok(())
     }
     if kind == DOUBLE || kind == FLOAT {
         let f = match v {
-            serial.VFloat(x) => x
-            serial.VInt(n) => n as f64
-            serial.VUint(u) => u as f64
+            serialization.VFloat(x) => x
+            serialization.VInt(n) => n as f64
+            serialization.VUint(u) => u as f64
             _ => { return Err(bad_value(path, kind, "a number")) }
         }
         if kind == DOUBLE {
@@ -419,14 +419,14 @@ fn put_scalar(inout out: List[u8], kind: i32, v: serial.Value, path: List[u8]) -
     }
     if kind == STRING {
         match v {
-            serial.VStr(s) => { out.extend(s) }
+            serialization.VStr(s) => { out.extend(s) }
             _ => { return Err(bad_value(path, kind, "a string")) }
         }
         return Ok(())
     }
     if kind == BYTES {
         match v {
-            serial.VBytes(s) => { out.extend(s) }
+            serialization.VBytes(s) => { out.extend(s) }
             _ => { return Err(bad_value(path, kind, "bytes")) }
         }
         return Ok(())
@@ -435,7 +435,7 @@ fn put_scalar(inout out: List[u8], kind: i32, v: serial.Value, path: List[u8]) -
 }
 
 /// A scalar with its tag; a length-delimited kind gets its length first.
-fn put_tagged(inout out: List[u8], num: u32, kind: i32, v: serial.Value, path: List[u8]) -> Result[(), serial.Error] {
+fn put_tagged(inout out: List[u8], num: u32, kind: i32, v: serialization.Value, path: List[u8]) -> Result[(), serialization.Error] {
     let wt = wire_type_of(kind)
     put_tag(inout out, num, wt)
     if wt == WT_LEN {
@@ -448,7 +448,7 @@ fn put_tagged(inout out: List[u8], num: u32, kind: i32, v: serial.Value, path: L
     put_scalar(inout out, kind, v, path)
 }
 
-fn put_message_field(reg: Registry, inout out: List[u8], num: u32, msg: List[u8], v: serial.Value, depth: usize, lim: Limits, path: List[u8]) -> Result[(), serial.Error] {
+fn put_message_field(reg: Registry, inout out: List[u8], num: u32, msg: List[u8], v: serialization.Value, depth: usize, lim: Limits, path: List[u8]) -> Result[(), serialization.Error] {
     let m = match reg.find(msg) {
         Some(x) => x
         None => {
@@ -458,7 +458,7 @@ fn put_message_field(reg: Registry, inout out: List[u8], num: u32, msg: List[u8]
         }
     }
     let es = match v {
-        serial.VMap(x) => x
+        serialization.VMap(x) => x
         _ => { return Err(bad_value(path, MESSAGE, "a message")) }
     }
     let mut tmp: List[u8] = List.new()
@@ -470,11 +470,11 @@ fn put_message_field(reg: Registry, inout out: List[u8], num: u32, msg: List[u8]
 }
 
 /// A map key's text as the wire value of `kind`.
-fn map_key_value(kind: i32, text: List[u8], path: List[u8]) -> Result[serial.Value, serial.Error] {
-    if kind == STRING { return Ok(serial.VStr(text)) }
+fn map_key_value(kind: i32, text: List[u8], path: List[u8]) -> Result[serialization.Value, serialization.Error] {
+    if kind == STRING { return Ok(serialization.VStr(text)) }
     if kind == BOOL {
-        if bytes.eq(text, "true".bytes()) { return Ok(serial.VBool(true)) }
-        if bytes.eq(text, "false".bytes()) { return Ok(serial.VBool(false)) }
+        if bytes.eq(text, "true".bytes()) { return Ok(serialization.VBool(true)) }
+        if bytes.eq(text, "false".bytes()) { return Ok(serialization.VBool(false)) }
         return Err(err_at(path, String.from("a bool map key is true or false")))
     }
     let neg = text.len() > 0 && text[0] == 45
@@ -483,34 +483,34 @@ fn map_key_value(kind: i32, text: List[u8], path: List[u8]) -> Result[serial.Val
         Some(u) => {
             if neg {
                 if u > 9223372036854775808 { return Err(err_at(path, String.from("a map key out of range"))) }
-                if u == 9223372036854775808 { return Ok(serial.VInt((0 - 9223372036854775807) - 1)) }
-                return Ok(serial.VInt((0 as i64) - (u as i64)))
+                if u == 9223372036854775808 { return Ok(serialization.VInt((0 - 9223372036854775807) - 1)) }
+                return Ok(serialization.VInt((0 as i64) - (u as i64)))
             }
-            if kind == UINT32 || kind == UINT64 || kind == FIXED32 || kind == FIXED64 { return Ok(serial.VUint(u)) }
+            if kind == UINT32 || kind == UINT64 || kind == FIXED32 || kind == FIXED64 { return Ok(serialization.VUint(u)) }
             if u > 9223372036854775807 { return Err(err_at(path, String.from("a map key out of range"))) }
-            Ok(serial.VInt(u as i64))
+            Ok(serialization.VInt(u as i64))
         }
         None => Err(err_at(path, String.from("an integer map key is its decimal text")))
     }
 }
 
-fn enc_message(reg: Registry, m: Message, es: List[serial.Entry], inout out: List[u8], depth: usize, lim: Limits, path: List[u8]) -> Result[(), serial.Error] {
+fn enc_message(reg: Registry, m: Message, es: List[serialization.Entry], inout out: List[u8], depth: usize, lim: Limits, path: List[u8]) -> Result[(), serialization.Error] {
     if depth > lim.max_depth { return Err(err_at(path, String.from("messages are nested too deeply"))) }
     for f in m.fields {
-        let fpath = serial.path_field(path, f.name)
+        let fpath = serialization.path_field(path, f.name)
         let v = match find_entry(es, f.name) {
             Some(x) => x
-            None => serial.VNull
+            None => serialization.VNull
         }
         if f.shape == 2 {
             // a map: entries { key = 1, value = 2 }
             let items = match v {
-                serial.VMap(x) => x
-                serial.VNull => List.new()
+                serialization.VMap(x) => x
+                serialization.VNull => List.new()
                 _ => { return Err(bad_value(fpath, MESSAGE, "a map")) }
             }
             for e in items {
-                let epath = serial.path_field(fpath, e.key)
+                let epath = serialization.path_field(fpath, e.key)
                 let mut ent: List[u8] = List.new()
                 put_tagged(inout ent, 1, f.key_kind, map_key_value(f.key_kind, e.key, epath)?, epath)?
                 if f.val_kind == MESSAGE {
@@ -524,8 +524,8 @@ fn enc_message(reg: Registry, m: Message, es: List[serial.Entry], inout out: Lis
             }
         } else if f.shape == 1 {
             let items = match v {
-                serial.VList(x) => x
-                serial.VNull => List.new()
+                serialization.VList(x) => x
+                serialization.VNull => List.new()
                 _ => { return Err(bad_value(fpath, f.kind, "a list")) }
             }
             if items.len() > lim.max_elements { return Err(err_at(fpath, String.from("too many elements"))) }
@@ -533,7 +533,7 @@ fn enc_message(reg: Registry, m: Message, es: List[serial.Entry], inout out: Lis
                 let mut body: List[u8] = List.new()
                 let mut i: usize = 0
                 for x in items {
-                    put_scalar(inout body, f.kind, x, serial.path_index(fpath, i))?
+                    put_scalar(inout body, f.kind, x, serialization.path_index(fpath, i))?
                     i += 1
                 }
                 put_tag(inout out, f.num, WT_LEN)
@@ -542,7 +542,7 @@ fn enc_message(reg: Registry, m: Message, es: List[serial.Entry], inout out: Lis
             } else if !f.packed {
                 let mut i: usize = 0
                 for x in items {
-                    let ipath = serial.path_index(fpath, i)
+                    let ipath = serialization.path_index(fpath, i)
                     if f.kind == MESSAGE {
                         put_message_field(reg, inout out, f.num, f.msg, x, depth, lim, ipath)?
                     } else {
@@ -554,12 +554,12 @@ fn enc_message(reg: Registry, m: Message, es: List[serial.Entry], inout out: Lis
         } else {
             if f.kind == MESSAGE {
                 match v {
-                    serial.VNull => {}
+                    serialization.VNull => {}
                     _ => { put_message_field(reg, inout out, f.num, f.msg, v, depth, lim, fpath)? }
                 }
             } else if f.presence {
                 match v {
-                    serial.VNull => {}
+                    serialization.VNull => {}
                     _ => { put_tagged(inout out, f.num, f.kind, v, fpath)? }
                 }
             } else if !is_default(f.kind, v) {
@@ -568,22 +568,22 @@ fn enc_message(reg: Registry, m: Message, es: List[serial.Entry], inout out: Lis
         }
     }
     for o in m.oneofs {
-        let opath = serial.path_field(path, o.name)
+        let opath = serialization.path_field(path, o.name)
         match find_entry(es, o.name) {
-            Some(serial.VMap(one)) => {
+            Some(serialization.VMap(one)) => {
                 // { variant: { value: x } }
                 if one.len() == 1 {
                     let vname = one[0].key
                     let inner = one[0].value
-                    let payload = match serial.member(inner, "value") {
+                    let payload = match serialization.member(inner, "value") {
                         Some(x) => x
-                        None => serial.VNull
+                        None => serialization.VNull
                     }
                     let mut found = false
                     for f in o.variants {
                         if bytes.eq(f.name, vname) {
                             found = true
-                            let vpath = serial.path_field(opath, vname)
+                            let vpath = serialization.path_field(opath, vname)
                             if f.kind == MESSAGE {
                                 put_message_field(reg, inout out, f.num, f.msg, payload, depth, lim, vpath)?
                             } else {
@@ -599,22 +599,22 @@ fn enc_message(reg: Registry, m: Message, es: List[serial.Entry], inout out: Lis
     }
     // what an earlier decode did not know goes back unchanged
     match find_entry(es, "unknown_fields".bytes()) {
-        Some(serial.VBytes(u)) => { out.extend(u) }
+        Some(serialization.VBytes(u)) => { out.extend(u) }
         _ => {}
     }
     Ok(())
 }
 
-// ---- decoding: bytes and a schema to a serial.Value ----
+// ---- decoding: bytes and a schema to a serialization.Value ----
 
-fn default_of(kind: i32) -> serial.Value {
-    if kind == INT32 || kind == INT64 || kind == SINT32 || kind == SINT64 || kind == SFIXED32 || kind == SFIXED64 || kind == ENUM { return serial.VInt(0) }
-    if kind == UINT32 || kind == UINT64 || kind == FIXED32 || kind == FIXED64 { return serial.VUint(0) }
-    if kind == BOOL { return serial.VBool(false) }
-    if kind == DOUBLE || kind == FLOAT { return serial.VFloat(0.0) }
-    if kind == STRING { return serial.VStr(List.new()) }
-    if kind == BYTES { return serial.VBytes(List.new()) }
-    serial.VNull
+fn default_of(kind: i32) -> serialization.Value {
+    if kind == INT32 || kind == INT64 || kind == SINT32 || kind == SINT64 || kind == SFIXED32 || kind == SFIXED64 || kind == ENUM { return serialization.VInt(0) }
+    if kind == UINT32 || kind == UINT64 || kind == FIXED32 || kind == FIXED64 { return serialization.VUint(0) }
+    if kind == BOOL { return serialization.VBool(false) }
+    if kind == DOUBLE || kind == FLOAT { return serialization.VFloat(0.0) }
+    if kind == STRING { return serialization.VStr(List.new()) }
+    if kind == BYTES { return serialization.VBytes(List.new()) }
+    serialization.VNull
 }
 
 /// Where a field's payload is: `(start, end, next)`: for a varint or fixed field the value's bytes, for a
@@ -665,7 +665,7 @@ fn skip_group(b: List[u8], pos: usize, end: usize, num: u32, depth: usize) -> Re
 
 /// One scalar of `kind` from the payload `[ps, pe)` of a field with wire type `wt`; None when the wire type is not
 /// the kind's (the field is then unknown).
-fn dec_scalar(kind: i32, wt: u32, b: List[u8], ps: usize, pe: usize, path: List[u8]) -> Result[Option[serial.Value], serial.Error] {
+fn dec_scalar(kind: i32, wt: u32, b: List[u8], ps: usize, pe: usize, path: List[u8]) -> Result[Option[serialization.Value], serialization.Error] {
     if wt != wire_type_of(kind) { return Ok(None) }
     if wt == WT_VARINT {
         let r1_ = match get_varint(b, ps) {
@@ -673,62 +673,62 @@ fn dec_scalar(kind: i32, wt: u32, b: List[u8], ps: usize, pe: usize, path: List[
             Err(e) => { return Err(err_at(path, e)) }
         }
         let (v, nq) = r1_
-        if kind == INT32 || kind == ENUM { return Ok(Some(serial.VInt(sx32((v & 0xffffffff) as u32) as i64))) }
-        if kind == INT64 { return Ok(Some(serial.VInt(from_bits64(v)))) }
-        if kind == UINT32 { return Ok(Some(serial.VUint(v & 0xffffffff))) }
-        if kind == UINT64 { return Ok(Some(serial.VUint(v))) }
-        if kind == SINT32 { return Ok(Some(serial.VInt(unzigzag64(v & 0xffffffff)))) }
-        if kind == SINT64 { return Ok(Some(serial.VInt(unzigzag64(v)))) }
-        return Ok(Some(serial.VBool(v != 0)))
+        if kind == INT32 || kind == ENUM { return Ok(Some(serialization.VInt(sx32((v & 0xffffffff) as u32) as i64))) }
+        if kind == INT64 { return Ok(Some(serialization.VInt(from_bits64(v)))) }
+        if kind == UINT32 { return Ok(Some(serialization.VUint(v & 0xffffffff))) }
+        if kind == UINT64 { return Ok(Some(serialization.VUint(v))) }
+        if kind == SINT32 { return Ok(Some(serialization.VInt(unzigzag64(v & 0xffffffff)))) }
+        if kind == SINT64 { return Ok(Some(serialization.VInt(unzigzag64(v)))) }
+        return Ok(Some(serialization.VBool(v != 0)))
     }
     if wt == WT_I32 {
         let v = match get_fixed32(b, ps) {
             Ok(x) => x
             Err(e) => { return Err(err_at(path, e)) }
         }
-        if kind == FIXED32 { return Ok(Some(serial.VUint(v as u64))) }
-        if kind == SFIXED32 { return Ok(Some(serial.VInt(sx32(v) as i64))) }
-        return Ok(Some(serial.VFloat(f32.from_bits(v) as f64)))
+        if kind == FIXED32 { return Ok(Some(serialization.VUint(v as u64))) }
+        if kind == SFIXED32 { return Ok(Some(serialization.VInt(sx32(v) as i64))) }
+        return Ok(Some(serialization.VFloat(f32.from_bits(v) as f64)))
     }
     if wt == WT_I64 {
         let v = match get_fixed64(b, ps) {
             Ok(x) => x
             Err(e) => { return Err(err_at(path, e)) }
         }
-        if kind == FIXED64 { return Ok(Some(serial.VUint(v))) }
-        if kind == SFIXED64 { return Ok(Some(serial.VInt(from_bits64(v)))) }
-        return Ok(Some(serial.VFloat(f64.from_bits(v))))
+        if kind == FIXED64 { return Ok(Some(serialization.VUint(v))) }
+        if kind == SFIXED64 { return Ok(Some(serialization.VInt(from_bits64(v)))) }
+        return Ok(Some(serialization.VFloat(f64.from_bits(v))))
     }
     // length-delimited: string or bytes
     let s = b.slice(ps, pe)
     if kind == STRING {
         if !utf8.valid(s.copy()) { return Err(err_at(path, String.from("a string that is not valid UTF-8"))) }
-        return Ok(Some(serial.VStr(s)))
+        return Ok(Some(serialization.VStr(s)))
     }
-    Ok(Some(serial.VBytes(s)))
+    Ok(Some(serialization.VBytes(s)))
 }
 
 /// A map key as text.
-fn key_text(kind: i32, v: serial.Value) -> List[u8] {
+fn key_text(kind: i32, v: serialization.Value) -> List[u8] {
     match v {
-        serial.VStr(s) => s
-        serial.VBool(x) => { if x { "true".bytes() } else { "false".bytes() } }
-        serial.VInt(n) => bytes.from_i64(n)
-        serial.VUint(u) => bytes.from_u64(u)
+        serialization.VStr(s) => s
+        serialization.VBool(x) => { if x { "true".bytes() } else { "false".bytes() } }
+        serialization.VInt(n) => bytes.from_i64(n)
+        serialization.VUint(u) => bytes.from_u64(u)
         _ => List.new()
     }
 }
 
-fn dec_message(reg: Registry, m: Message, b: List[u8], start: usize, end: usize, depth: usize, lim: Limits, path: List[u8]) -> Result[serial.Value, serial.Error] {
+fn dec_message(reg: Registry, m: Message, b: List[u8], start: usize, end: usize, depth: usize, lim: Limits, path: List[u8]) -> Result[serialization.Value, serialization.Error] {
     if depth > lim.max_depth { return Err(err_at(path, String.from("messages are nested too deeply"))) }
     let nf = m.fields.len()
-    let mut vals: List[serial.Value] = List.new()
+    let mut vals: List[serialization.Value] = List.new()
     let mut seen: List[bool] = List.new()
-    let mut lists: List[List[serial.Value]] = List.new()
+    let mut lists: List[List[serialization.Value]] = List.new()
     let mut raws: List[List[u8]] = List.new()
-    let mut maps: List[List[serial.Entry]] = List.new()
+    let mut maps: List[List[serialization.Entry]] = List.new()
     for f in m.fields {
-        vals.push(serial.VNull)
+        vals.push(serialization.VNull)
         seen.push(false)
         lists.push(List.new())
         raws.push(List.new())
@@ -736,11 +736,11 @@ fn dec_message(reg: Registry, m: Message, b: List[u8], start: usize, end: usize,
     }
     // oneofs: the variant seen last (-1: none), its value or the merged raw bytes of a message
     let mut o_var: List[i64] = List.new()
-    let mut o_val: List[serial.Value] = List.new()
+    let mut o_val: List[serialization.Value] = List.new()
     let mut o_raw: List[List[u8]] = List.new()
     for o in m.oneofs {
         o_var.push(-1)
-        o_val.push(serial.VNull)
+        o_val.push(serialization.VNull)
         o_raw.push(List.new())
     }
     let mut unknown: List[u8] = List.new()
@@ -792,12 +792,12 @@ fn dec_message(reg: Registry, m: Message, b: List[u8], start: usize, end: usize,
         if fi >= 0 {
             let idx = fi as usize
             let f = m.fields[idx].copy()
-            let fpath = serial.path_field(path, f.name)
+            let fpath = serialization.path_field(path, f.name)
             if f.shape == 2 {
                 if wt == WT_LEN {
                     // an entry: key = 1, value = 2
-                    let mut kv: serial.Value = default_of(f.key_kind)
-                    let mut vv: serial.Value = default_of(f.val_kind)
+                    let mut kv: serialization.Value = default_of(f.key_kind)
+                    let mut vv: serialization.Value = default_of(f.val_kind)
                     let mut vraw: List[u8] = List.new()
                     let mut have_v = false
                     let mut ip = ps.copy()
@@ -840,20 +840,20 @@ fn dec_message(reg: Registry, m: Message, b: List[u8], start: usize, end: usize,
                             Some(x) => x
                             None => { return Err(err_at(fpath, String.from("a map value of an unknown message type"))) }
                         }
-                        vv = dec_message(reg, sub, vraw, 0, vraw.len(), depth + 1, lim, serial.path_field(fpath, ktext))?
+                        vv = dec_message(reg, sub, vraw, 0, vraw.len(), depth + 1, lim, serialization.path_field(fpath, ktext))?
                     }
                     // a later entry with the same key replaces the earlier one
-                    let mut es: List[serial.Entry] = List.new()
+                    let mut es: List[serialization.Entry] = List.new()
                     let mut replaced = false
                     for e in maps[idx] {
                         if bytes.eq(e.key, ktext) {
-                            es.push(serial.Entry(ktext.copy(), vv))
+                            es.push(serialization.Entry(ktext.copy(), vv))
                             replaced = true
                         } else {
                             es.push(e)
                         }
                     }
-                    if !replaced { es.push(serial.Entry(ktext, vv)) }
+                    if !replaced { es.push(serialization.Entry(ktext, vv)) }
                     if es.len() > lim.max_elements { return Err(err_at(fpath, String.from("too many map entries"))) }
                     maps[idx] = es
                     seen[idx] = true
@@ -866,7 +866,7 @@ fn dec_message(reg: Registry, m: Message, b: List[u8], start: usize, end: usize,
                             Some(x) => x
                             None => { return Err(err_at(fpath, String.from("a field of an unknown message type"))) }
                         }
-                        let v = dec_message(reg, sub, b, ps, pe, depth + 1, lim, serial.path_index(fpath, lists[idx].len()))?
+                        let v = dec_message(reg, sub, b, ps, pe, depth + 1, lim, serialization.path_index(fpath, lists[idx].len()))?
                         lists[idx].push(v)
                         taken = true
                     }
@@ -927,7 +927,7 @@ fn dec_message(reg: Registry, m: Message, b: List[u8], start: usize, end: usize,
             let k = oi as usize
             let j = oj as usize
             let f = m.oneofs[k].variants[j].copy()
-            let fpath = serial.path_field(serial.path_field(path, m.oneofs[k].name), f.name)
+            let fpath = serialization.path_field(serialization.path_field(path, m.oneofs[k].name), f.name)
             if f.kind == MESSAGE {
                 if wt == WT_LEN {
                     if o_var[k] != oj { o_raw[k] = List.new() }
@@ -950,14 +950,14 @@ fn dec_message(reg: Registry, m: Message, b: List[u8], start: usize, end: usize,
         p = nx
     }
     // the record: every field present, absent ones with their defaults
-    let mut es: List[serial.Entry] = List.new()
+    let mut es: List[serialization.Entry] = List.new()
     for i in 0..nf {
         let f = m.fields[i].copy()
-        let fpath = serial.path_field(path, f.name)
+        let fpath = serialization.path_field(path, f.name)
         if f.shape == 2 {
-            es.push(serial.Entry(f.name.copy(), serial.VMap(maps[i].copy())))
+            es.push(serialization.Entry(f.name.copy(), serialization.VMap(maps[i].copy())))
         } else if f.shape == 1 {
-            es.push(serial.Entry(f.name.copy(), serial.VList(lists[i].copy())))
+            es.push(serialization.Entry(f.name.copy(), serialization.VList(lists[i].copy())))
         } else if f.kind == MESSAGE {
             if seen[i] {
                 let sub = match reg.find(f.msg) {
@@ -965,22 +965,22 @@ fn dec_message(reg: Registry, m: Message, b: List[u8], start: usize, end: usize,
                     None => { return Err(err_at(fpath, String.from("a field of an unknown message type"))) }
                 }
                 let r = raws[i].copy()
-                es.push(serial.Entry(f.name.copy(), dec_message(reg, sub, r, 0, r.len(), depth + 1, lim, fpath)?))
+                es.push(serialization.Entry(f.name.copy(), dec_message(reg, sub, r, 0, r.len(), depth + 1, lim, fpath)?))
             } else {
-                es.push(serial.Entry(f.name.copy(), serial.VNull))
+                es.push(serialization.Entry(f.name.copy(), serialization.VNull))
             }
         } else if seen[i] {
-            es.push(serial.Entry(f.name.copy(), vals[i].copy()))
+            es.push(serialization.Entry(f.name.copy(), vals[i].copy()))
         } else if f.presence {
-            es.push(serial.Entry(f.name.copy(), serial.VNull))
+            es.push(serialization.Entry(f.name.copy(), serialization.VNull))
         } else {
-            es.push(serial.Entry(f.name.copy(), default_of(f.kind)))
+            es.push(serialization.Entry(f.name.copy(), default_of(f.kind)))
         }
     }
     for k in 0..m.oneofs.len() {
         let o = m.oneofs[k].copy()
         if o_var[k] < 0 {
-            es.push(serial.Entry(o.name.copy(), serial.VNull))
+            es.push(serialization.Entry(o.name.copy(), serialization.VNull))
         } else {
             let f = o.variants[o_var[k] as usize].copy()
             let mut payload = o_val[k].copy()
@@ -990,75 +990,75 @@ fn dec_message(reg: Registry, m: Message, b: List[u8], start: usize, end: usize,
                     None => { return Err(err_at(path, String.from("a oneof member of an unknown message type"))) }
                 }
                 let r = o_raw[k].copy()
-                payload = dec_message(reg, sub, r, 0, r.len(), depth + 1, lim, serial.path_field(serial.path_field(path, o.name), f.name))?
+                payload = dec_message(reg, sub, r, 0, r.len(), depth + 1, lim, serialization.path_field(serialization.path_field(path, o.name), f.name))?
             }
-            let mut inner: List[serial.Entry] = List.new()
-            inner.push(serial.Entry("value".bytes(), payload))
-            let mut one: List[serial.Entry] = List.new()
-            one.push(serial.Entry(f.name.copy(), serial.VMap(inner)))
-            es.push(serial.Entry(o.name.copy(), serial.VMap(one)))
+            let mut inner: List[serialization.Entry] = List.new()
+            inner.push(serialization.Entry("value".bytes(), payload))
+            let mut one: List[serialization.Entry] = List.new()
+            one.push(serialization.Entry(f.name.copy(), serialization.VMap(inner)))
+            es.push(serialization.Entry(o.name.copy(), serialization.VMap(one)))
         }
     }
     // only when there is something: a hand-written message type without an `unknown_fields` member decodes fine until it meets unknown data
-    if unknown.len() > 0 { es.push(serial.Entry("unknown_fields".bytes(), serial.VBytes(unknown))) }
-    Ok(serial.VMap(es))
+    if unknown.len() > 0 { es.push(serialization.Entry("unknown_fields".bytes(), serialization.VBytes(unknown))) }
+    Ok(serialization.VMap(es))
 }
 
 // ---- typed access ----
 
-fn message_named[N: strings.Text](reg: Registry, name: N) -> Result[Message, serial.Error] {
+fn message_named[N: strings.Text](reg: Registry, name: N) -> Result[Message, serialization.Error] {
     match reg.find(name.text().bytes()) {
         Some(m) => Ok(m)
         None => {
             let mut w = String.from("no message called ")
             w.append(name.text())
-            Err(serial.error_at(List.new(), w.bytes()))
+            Err(serialization.error_at(List.new(), w.bytes()))
         }
     }
 }
 
 /// `x` (a type that is `Serialize`: a generated message) as the wire form of the message `msg` of `reg`.
-pub fn encode[T: serial.Serialize, N: strings.Text](reg: Registry, msg: N, x: T) -> Result[List[u8], serial.Error] {
+pub fn encode[T: serialization.Serialize, N: strings.Text](reg: Registry, msg: N, x: T) -> Result[List[u8], serialization.Error] {
     encode_with(reg, msg, x, limits())
 }
 
-pub fn encode_with[T: serial.Serialize, N: strings.Text](reg: Registry, msg: N, x: T, lim: Limits) -> Result[List[u8], serial.Error] {
+pub fn encode_with[T: serialization.Serialize, N: strings.Text](reg: Registry, msg: N, x: T, lim: Limits) -> Result[List[u8], serialization.Error] {
     let m = message_named(reg, msg)?
-    let v = serial.to_value(x)?
+    let v = serialization.to_value(x)?
     let es = match v {
-        serial.VMap(e) => e
-        _ => { return Err(serial.error("a message is a record")) }
+        serialization.VMap(e) => e
+        _ => { return Err(serialization.error("a message is a record")) }
     }
     let mut out: List[u8] = List.new()
     enc_message(reg, m, es, inout out, 0, lim, List.new())?
-    if out.len() > lim.max_bytes { return Err(serial.error("the message is larger than the limit")) }
+    if out.len() > lim.max_bytes { return Err(serialization.error("the message is larger than the limit")) }
     Ok(out)
 }
 
 /// The message `msg` of `reg` in `b`, as a value of type T (a generated message).
-pub fn decode[T: serial.Deserialize, N: strings.Text](reg: Registry, msg: N, b: List[u8]) -> Result[T, serial.Error] {
+pub fn decode[T: serialization.Deserialize, N: strings.Text](reg: Registry, msg: N, b: List[u8]) -> Result[T, serialization.Error] {
     decode_with(reg, msg, b, limits())
 }
 
-pub fn decode_with[T: serial.Deserialize, N: strings.Text](reg: Registry, msg: N, b: List[u8], lim: Limits) -> Result[T, serial.Error] {
-    if b.len() > lim.max_bytes { return Err(serial.error("the input is larger than the limit")) }
+pub fn decode_with[T: serialization.Deserialize, N: strings.Text](reg: Registry, msg: N, b: List[u8], lim: Limits) -> Result[T, serialization.Error] {
+    if b.len() > lim.max_bytes { return Err(serialization.error("the input is larger than the limit")) }
     let m = message_named(reg, msg)?
     let v = dec_message(reg, m, b, 0, b.len(), 0, lim, List.new())?
-    serial.from_value(v)
+    serialization.from_value(v)
 }
 
-/// The message `msg` in `b` as a `serial.Value` (names and values, no Eider type).
-pub fn decode_value[N: strings.Text](reg: Registry, msg: N, b: List[u8]) -> Result[serial.Value, serial.Error] {
+/// The message `msg` in `b` as a `serialization.Value` (names and values, no Eider type).
+pub fn decode_value[N: strings.Text](reg: Registry, msg: N, b: List[u8]) -> Result[serialization.Value, serialization.Error] {
     let m = message_named(reg, msg)?
     dec_message(reg, m, b, 0, b.len(), 0, limits(), List.new())
 }
 
-/// A `serial.Value` (a record: what `serial.to_value` gives for a message) as the wire form of `msg`.
-pub fn encode_value[N: strings.Text](reg: Registry, msg: N, v: serial.Value) -> Result[List[u8], serial.Error] {
+/// A `serialization.Value` (a record: what `serialization.to_value` gives for a message) as the wire form of `msg`.
+pub fn encode_value[N: strings.Text](reg: Registry, msg: N, v: serialization.Value) -> Result[List[u8], serialization.Error] {
     let m = message_named(reg, msg)?
     let es = match v {
-        serial.VMap(e) => e
-        _ => { return Err(serial.error("a message is a record")) }
+        serialization.VMap(e) => e
+        _ => { return Err(serialization.error("a message is a record")) }
     }
     let mut out: List[u8] = List.new()
     enc_message(reg, m, es, inout out, 0, limits(), List.new())?

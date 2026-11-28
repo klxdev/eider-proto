@@ -4,7 +4,7 @@
 import std.bytes
 import std.encoding
 import std.io
-import std.serial
+import std.serialization
 import proto
 import proto.tests.buildkit.api_services_control_control as ctl
 import proto.tests.buildkit.github_com_moby_buildkit_solver_pb_ops as ops
@@ -15,8 +15,8 @@ fn main() uses io {
     let reg = ctl.registry()
     let mut attrs: Map[String, String] = Map.new()
     attrs.insert(String.from("filename"), String.from("Dockerfile"))
-    let def = ops.Definition(List[serial.Bytes("abc".bytes()), serial.Bytes(List.new())], Map.new(), None, serial.Bytes(List.new()))
-    let mut req = ctl.SolveRequest(String.from("ref-1"), Some(def), String.from(""), Map.new(), String.from("sess"), String.from("dockerfile.v0"), attrs, None, List[String.from("network.host")], Map.new(), false, None, List.new(), true, String.from(""), 7, false, serial.Bytes(List.new()))
+    let def = ops.Definition(List[serialization.Bytes("abc".bytes()), serialization.Bytes(List.new())], Map.new(), None, serialization.Bytes(List.new()))
+    let mut req = ctl.SolveRequest(String.from("ref-1"), Some(def), String.from(""), Map.new(), String.from("sess"), String.from("dockerfile.v0"), attrs, None, List[String.from("network.host")], Map.new(), false, None, List.new(), true, String.from(""), 7, false, serialization.Bytes(List.new()))
     let wire = ctl.encode_solve_request(reg, req).unwrap()
     say(encoding.hex(wire.copy()))
     let back = ctl.decode_solve_request(reg, wire.copy()).unwrap()
