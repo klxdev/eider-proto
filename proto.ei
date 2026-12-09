@@ -7,7 +7,8 @@
 //! The data model of `std/serialization` has names, and protobuf has numbers, so a message's shape comes from a
 //! `Registry` (the numbered fields of each message, by full name). The generator (`proto/gen`) writes the Eider types
 //! (`@[derive(Serialize, Deserialize)]`) and the function that builds their registry from `.proto` files; a registry
-//! can also be built by hand (`message`, `field`, ...).
+//! can also be built by hand (`message`, `field`, ...), or come from the record itself: `@[derive(Schema)]` with
+//! `@[proto(name = ..., tag = ...)]` and `proto.schema[T]()` (the section "the schema from an Eider type" below).
 //!
 //!     let reg = proto.registry()
 //!     reg.add(proto.message("demo.Person").field(1, "name", proto.STRING).field(2, "id", proto.INT32)
@@ -648,6 +649,7 @@ fn skip_group(b: List[u8], pos: usize, end: usize, num: u32, depth: usize) -> Re
     while p < end {
         let (t, q) = get_varint(b, p)?
         let wt = (t & 7) as u32
+        if (t >> (3 as u64)) == 0 || (t >> (3 as u64)) > 536870911 { return Err(String.from("a field number out of range")) }
         let n = (t >> (3 as u64)) as u32
         if wt == WT_EGROUP {
             if n != num { return Err(String.from("an end-group tag that does not match")) }
@@ -1063,4 +1065,291 @@ pub fn encode_value[N: strings.Text](reg: Registry, msg: N, v: serialization.Val
     let mut out: List[u8] = List.new()
     enc_message(reg, m, es, inout out, 0, limits(), List.new())?
     Ok(out)
+}
+
+// ---- the schema from an Eider type: `@[derive(Schema)]` ----
+//
+// A record that derives `Schema` (next to `Serialize` and `Deserialize`) describes its own message, so no `.proto`
+// file and no hand-built registry is needed:
+//
+//     @[derive(Serialize, Deserialize, Schema), proto(name = "demo.Person")]
+//     type Person = {
+//         @[proto(tag = 1)] name: String,
+//         @[proto(tag = 2)] id: i32,
+//         @[proto(tag = 3)] emails: List[String],
+//         @[proto(tag = 4, kind = "sint64")] balance: i64,
+//     }
+//
+//     let reg = proto.schema[Person]()
+//     let bytes = proto.marshal(reg, person)?
+//     let back = proto.unmarshal[Person](reg, bytes)?
+//
+// The field types are those the generator writes (the header of `proto/gen`): `i32` is `int32`, `i64` `int64`, `u32`
+// `uint32`, `u64` `uint64`, `f64` `double`, `bool`, `String`, `serialization.Bytes` `bytes`; `kind` chooses another
+// encoding of the same Eider type (`sint32`, `sfixed32` and `enum` for an `i32`, `sint64` and `sfixed64` for an `i64`,
+// `fixed32` for a `u32`, `fixed64` for a `u64`, `float` for an `f64`). A record that derives `Schema` is a message
+// field when it is in an `Option` (`Option[Inner]`: a message field may be absent), `Option` of a scalar is an
+// `optional` field, `List` a repeated one (packed unless `unpacked`), `Map[String, V]` a map (`key` names the key
+// type when it is not `string`: the keys are then its text, as in generated code), `Box` is what it holds. An
+// `Option` of an enum that derives `Schema` is a oneof: every variant holds one field named `value` and has a `tag`.
+// A field named `unknown_fields` (a `serialization.Bytes`, `@[serialization(default)]`) is not a field of the message:
+// it keeps what the decoder does not know.
+//
+// A field without a `tag` has its position in the record as its number (the first field is 1), which is right
+// only until a field is added before another, removed or moved: give every field of a message that is stored or
+// sent to other programs its `tag`. What cannot be a schema traps when the schema is built, with a message that
+// names the type or the field: a record without a `name`, a number used twice or out of range, a `kind` or `key`
+// that does not fit the field's type, a message field that is not an `Option`, a oneof variant without a `tag`.
+
+/// On a type: `name`, the message's full name. On a field or a oneof's variant: `tag`, its field number; `kind`,
+/// another encoding of the field's type; `key`, the key type of a map; `unpacked`, a repeated scalar written
+/// unpacked.
+pub attr proto {
+    name: str = "",
+    tag: u32 = 0,
+    @[key(values = "int32, sint32, sfixed32, enum, int64, sint64, sfixed64, uint32, fixed32, uint64, fixed64, double, float")] kind: str = "",
+    @[key(values = "string, bool, int32, sint32, sfixed32, int64, sint64, sfixed64, uint32, fixed32, uint64, fixed64")] key: str = "",
+    unpacked: bool = false,
+}
+
+/// What `@[proto(...)]` says of one field, for `Schema.proto_part`.
+pub type Spec = { num: u32, name: str, kind: str, key: str, unpacked: bool }
+
+/// What a field of an Eider type is in a message: one numbered field, or the members of a oneof.
+pub type Part = | One(field: Field) | Members(variants: List[Field])
+
+/// A type that can be a field of a message. Records and enums derive it (a record is a message, an enum the
+/// members of a oneof); the scalar types, `Option`, `List`, `Map[String, V]` and `Box` have it.
+@[derive]
+pub trait Schema {
+    /// The field a value of this type is, for the numbers and names in `s`.
+    fn proto_part(s: Spec) -> Part {
+        comptime if is_enum_type[Self] {
+            Members(members_of[Self]())
+        } else {
+            if s.kind.len() > 0 { panic("proto: the field {s.name} is a message: `kind` does not apply") }
+            let mut f = field_of(s.num, s.name, MESSAGE, 0)
+            f.msg = name_of[Self]().bytes()
+            // (presence comes from the Option around it; `add_record` refuses a message field without one)
+            One(f)
+        }
+    }
+
+    /// Adds the messages this type needs to `reg`: itself (a record) and those of its fields.
+    fn proto_add(inout reg: Registry) {
+        comptime if is_enum_type[Self] { add_members[Self](inout reg) } else { add_record[Self](inout reg) }
+    }
+}
+
+fn kind_named(name: str) -> i32 {
+    if name == "double" { return DOUBLE }
+    if name == "float" { return FLOAT }
+    if name == "int64" { return INT64 }
+    if name == "uint64" { return UINT64 }
+    if name == "int32" { return INT32 }
+    if name == "fixed64" { return FIXED64 }
+    if name == "fixed32" { return FIXED32 }
+    if name == "bool" { return BOOL }
+    if name == "string" { return STRING }
+    if name == "uint32" { return UINT32 }
+    if name == "enum" { return ENUM }
+    if name == "sfixed32" { return SFIXED32 }
+    if name == "sfixed64" { return SFIXED64 }
+    if name == "sint32" { return SINT32 }
+    if name == "sint64" { return SINT64 }
+    0
+}
+
+/// A scalar field: `kind` when it is one of `allowed` (the kinds an Eider type can be), else the type's own.
+fn scalar_part(s: Spec, own: i32, allowed: List[i32], eider: str) -> Part {
+    let mut kind = own.copy()
+    if s.kind.len() > 0 {
+        kind = kind_named(s.kind)
+        if !allowed.contains(kind) { panic("proto: the field {s.name} is {eider}: kind = \"{s.kind}\" does not fit it") }
+    }
+    if s.key.len() > 0 { panic("proto: the field {s.name} is not a map: `key` does not apply") }
+    One(field_of(s.num, s.name, kind, 0))
+}
+
+impl Schema for i32 {
+    fn proto_part(s: Spec) -> Part { scalar_part(s, INT32, List[INT32, SINT32, SFIXED32, ENUM], "an i32") }
+    fn proto_add(inout reg: Registry) {}
+}
+impl Schema for i64 {
+    fn proto_part(s: Spec) -> Part { scalar_part(s, INT64, List[INT64, SINT64, SFIXED64], "an i64") }
+    fn proto_add(inout reg: Registry) {}
+}
+impl Schema for u32 {
+    fn proto_part(s: Spec) -> Part { scalar_part(s, UINT32, List[UINT32, FIXED32], "a u32") }
+    fn proto_add(inout reg: Registry) {}
+}
+impl Schema for u64 {
+    fn proto_part(s: Spec) -> Part { scalar_part(s, UINT64, List[UINT64, FIXED64], "a u64") }
+    fn proto_add(inout reg: Registry) {}
+}
+impl Schema for f64 {
+    fn proto_part(s: Spec) -> Part { scalar_part(s, DOUBLE, List[DOUBLE, FLOAT], "an f64") }
+    fn proto_add(inout reg: Registry) {}
+}
+impl Schema for bool {
+    fn proto_part(s: Spec) -> Part { scalar_part(s, BOOL, List[BOOL], "a bool") }
+    fn proto_add(inout reg: Registry) {}
+}
+impl Schema for String {
+    fn proto_part(s: Spec) -> Part { scalar_part(s, STRING, List[STRING], "a String") }
+    fn proto_add(inout reg: Registry) {}
+}
+impl Schema for serialization.Bytes {
+    fn proto_part(s: Spec) -> Part { scalar_part(s, BYTES, List[BYTES], "bytes") }
+    fn proto_add(inout reg: Registry) {}
+}
+
+impl[T: Schema] Schema for Box[T] {
+    fn proto_part(s: Spec) -> Part { T.proto_part(s) }
+    fn proto_add(inout reg: Registry) { T.proto_add(inout reg) }
+}
+
+impl[T: Schema] Schema for Option[T] {
+    fn proto_part(s: Spec) -> Part {
+        match T.proto_part(s) {
+            One(f) => {
+                if f.shape != 0 { panic("proto: the field {s.name} is an Option of a repeated field or a map") }
+                let mut g = f.copy()
+                g.presence = true
+                One(g)
+            }
+            Members(vs) => Members(vs)
+        }
+    }
+    fn proto_add(inout reg: Registry) { T.proto_add(inout reg) }
+}
+
+impl[T: Schema] Schema for List[T] {
+    fn proto_part(s: Spec) -> Part {
+        match T.proto_part(s) {
+            One(f) => {
+                if f.shape != 0 { panic("proto: the field {s.name} is a List of a repeated field or a map") }
+                let mut g = f.copy()
+                g.shape = 1
+                g.presence = false
+                g.packed = is_packable(f.kind) && !s.unpacked
+                One(g)
+            }
+            Members(vs) => panic("proto: the field {s.name} is a List of a oneof")
+        }
+    }
+    fn proto_add(inout reg: Registry) { T.proto_add(inout reg) }
+}
+
+impl[T: Schema] Schema for Map[String, T] {
+    fn proto_part(s: Spec) -> Part {
+        let mut key_kind = STRING
+        if s.key.len() > 0 { key_kind = kind_named(s.key) }
+        match T.proto_part(Spec(s.num, s.name, s.kind, "", false)) {
+            One(f) => {
+                if f.shape != 0 { panic("proto: the field {s.name} is a Map of a repeated field or a map") }
+                let mut g = field_of(s.num, s.name, MESSAGE, 2)
+                g.key_kind = key_kind
+                g.val_kind = f.kind
+                g.msg = f.msg.copy()
+                One(g)
+            }
+            Members(vs) => panic("proto: the field {s.name} is a Map of a oneof")
+        }
+    }
+    fn proto_add(inout reg: Registry) { T.proto_add(inout reg) }
+}
+
+fn part_of[F: Schema](s: Spec) -> Part { F.proto_part(s) }
+
+fn add_of[F: Schema](inout reg: Registry) { F.proto_add(inout reg) }
+
+/// The full name of the message a record type is: its `@[proto(name = "...")]`.
+pub fn name_of[T]() -> String {
+    if attr[proto](T).name.len() == 0 { panic("proto: a record that derives Schema needs @[proto(name = \"pkg.Message\")]") }
+    String.from(attr[proto](T).name)
+}
+
+fn check_number(msg: String, name: str, num: u32, seen: List[u32]) {
+    if num == 0 || num > 536870911 || (num >= 19000 && num <= 19999) { panic("proto: {msg}.{name}: the field number {num} is out of range or reserved") }
+    if seen.contains(num) { panic("proto: {msg}.{name}: the field number {num} is used twice") }
+}
+
+/// The message of record type `T` and those of its fields, added to `reg` (what the derived `proto_add` does).
+pub fn add_record[T](inout reg: Registry) {
+    let name = name_of[T]()
+    if reg.msgs.contains(name.copy()) { return }
+    let mut m = Message(name.bytes(), List.new(), List.new())
+    // a type that contains itself (through a Box, a List or a Map) finds this and stops
+    reg.add(m.copy())
+    let mut seen: List[u32] = List.new()
+    comptime for f in fields(T) {
+        comptime if f.name != "unknown_fields" {
+            let num: u32 = if attr[proto](f).tag != 0 { attr[proto](f).tag } else { (f.index as u32) + 1 }
+            match part_of[f.Type](Spec(num, f.name, attr[proto](f).kind, attr[proto](f).key, attr[proto](f).unpacked)) {
+                One(fl) => {
+                    if fl.kind == MESSAGE && fl.shape == 0 && !fl.presence { panic("proto: {name}.{f.name} is a message: a message field may be absent, so its type is an Option") }
+                    check_number(name.copy(), f.name, fl.num, seen)
+                    seen.push(fl.num)
+                    m.fields.push(fl)
+                }
+                Members(vs) => {
+                    for v in vs {
+                        check_number(name.copy(), f.name, v.num, seen)
+                        seen.push(v.num)
+                    }
+                    m.oneofs.push(Oneof(String.from(f.name).bytes(), vs))
+                }
+            }
+            add_of[f.Type](inout reg)
+        }
+    }
+    reg.add(m)
+}
+
+/// The members of the oneof that enum type `E` is: one per variant, each holding one field (`value`).
+pub fn members_of[E]() -> List[Field] {
+    let mut out: List[Field] = List.new()
+    comptime for v in variants(E) {
+        if attr[proto](v).tag == 0 { panic("proto: the oneof variant {v.name} needs @[proto(tag = N)]") }
+        comptime for p in fields(v) {
+            match part_of[p.Type](Spec(attr[proto](v).tag, v.name, attr[proto](v).kind, "", false)) {
+                One(f) => {
+                    if f.shape != 0 { panic("proto: the oneof variant {v.name} holds a repeated field or a map") }
+                    let mut g = f.copy()
+                    g.presence = true
+                    out.push(g)
+                }
+                Members(vs) => panic("proto: the oneof variant {v.name} holds a oneof")
+            }
+        }
+    }
+    out
+}
+
+/// The messages of the members of the oneof that enum type `E` is, added to `reg`.
+pub fn add_members[E](inout reg: Registry) {
+    comptime for v in variants(E) {
+        comptime for p in fields(v) { add_of[p.Type](inout reg) }
+    }
+}
+
+/// The registry of `T` (a record that derives `Schema`): its message and every message it refers to.
+pub fn schema[T: Schema]() -> Registry {
+    let mut reg = registry()
+    T.proto_add(inout reg)
+    reg
+}
+
+/// Adds the messages of `T` to a registry that has others.
+pub fn add_schema[T: Schema](inout reg: Registry) { T.proto_add(inout reg) }
+
+/// `x` as the wire form of its own message (`@[proto(name = ...)]`); `reg` is `schema[T]()` or holds it.
+pub fn marshal[T: Schema + serialization.Serialize](reg: Registry, x: T) -> Result[List[u8], serialization.Error] {
+    encode(reg, name_of[T](), x)
+}
+
+/// The message of `T` in `b`.
+pub fn unmarshal[T: Schema + serialization.Deserialize](reg: Registry, b: List[u8]) -> Result[T, serialization.Error] {
+    decode(reg, name_of[T](), b)
 }

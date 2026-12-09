@@ -1,6 +1,6 @@
 //! proto/wkt: the `.proto` text of the well-known types that generated code imports (`google/protobuf/...`): `Any`,
-//! `Timestamp`, `Duration`, `Empty`, `FieldMask` and the wrapper messages. They are ordinary messages here (a
-//! `Timestamp` is `{ seconds: i64, nanos: i32 }`); `Struct`, `Value` and `ListValue` are recursive and not included.
+//! `Timestamp`, `Duration`, `Empty`, `FieldMask`, the wrapper messages, and `Struct`, `Value`, `ListValue` and
+//! `NullValue`. They are ordinary messages here (a `Timestamp` is `{ seconds: i64, nanos: i32 }`).
 
 /// The text of the well-known file `path` (`google/protobuf/timestamp.proto`), None for any other path.
 pub fn source(path: String) -> Option[String] {
@@ -13,6 +13,9 @@ pub fn source(path: String) -> Option[String] {
     if path == String.from("google/protobuf/field_mask.proto") { return Some(String.from("syntax = \"proto3\";\npackage google.protobuf;\nmessage FieldMask {{ repeated string paths = 1; }}\n")) }
     if path == String.from("google/protobuf/wrappers.proto") {
         return Some(String.from("syntax = \"proto3\";\npackage google.protobuf;\nmessage DoubleValue {{ double value = 1; }}\nmessage FloatValue {{ float value = 1; }}\nmessage Int64Value {{ int64 value = 1; }}\nmessage UInt64Value {{ uint64 value = 1; }}\nmessage Int32Value {{ int32 value = 1; }}\nmessage UInt32Value {{ uint32 value = 1; }}\nmessage BoolValue {{ bool value = 1; }}\nmessage StringValue {{ string value = 1; }}\nmessage BytesValue {{ bytes value = 1; }}\n"))
+    }
+    if path == String.from("google/protobuf/struct.proto") {
+        return Some(String.from("syntax = \"proto3\";\npackage google.protobuf;\nmessage Struct {{ map<string, Value> fields = 1; }}\nmessage Value {{ oneof kind {{ NullValue null_value = 1; double number_value = 2; string string_value = 3; bool bool_value = 4; Struct struct_value = 5; ListValue list_value = 6; }} }}\nenum NullValue {{ NULL_VALUE = 0; }}\nmessage ListValue {{ repeated Value values = 1; }}\n"))
     }
     None
 }

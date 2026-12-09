@@ -1,0 +1,163 @@
+// `@[derive(Schema)]`: the registry of a record comes from the record itself (`proto.schema[T]()`), with
+// `@[proto(...)]` for the message's name, the field numbers and the encodings. The derived registry is compared with
+// one built by hand (the builder of `proto`), and the bytes with ones worked out from the wire format.
+
+import std.encoding
+import std.io
+import std.serialization
+import proto
+
+@[derive(Serialize, Deserialize, Schema), proto(name = "demo.Inner")]
+type Inner = { n: i32, @[serialization(default)] unknown_fields: serialization.Bytes }
+
+@[derive(Serialize, Deserialize, Schema)]
+type Shape =
+    | @[proto(tag = 30)] Circle(value: i32)
+    | @[proto(tag = 31)] Name(value: String)
+    | @[proto(tag = 32)] Boxed(value: Inner)
+    | @[proto(tag = 33, kind = "sint64")] Delta(value: i64)
+
+@[derive(Serialize, Deserialize, Schema), proto(name = "demo.Person")]
+type Person = {
+    @[proto(tag = 1)] name: String,
+    @[proto(tag = 2)] id: i32,
+    @[proto(tag = 4)] ok: bool,
+    @[proto(tag = 5)] big: u64,
+    @[proto(tag = 6)] neg: i64,
+    @[proto(tag = 7, kind = "sint32")] zz: i32,
+    @[proto(tag = 8, kind = "sint64")] zz64: i64,
+    @[proto(tag = 9, kind = "fixed32")] f32v: u32,
+    @[proto(tag = 10, kind = "sfixed64")] sf64: i64,
+    @[proto(tag = 11)] d: f64,
+    @[proto(tag = 12, kind = "float")] fl: f64,
+    @[proto(tag = 13)] data: serialization.Bytes,
+    @[proto(tag = 14)] tags: List[String],
+    @[proto(tag = 15)] nums: List[i32],
+    @[proto(tag = 16, unpacked)] raw: List[u64],
+    @[proto(tag = 17)] inners: List[Inner],
+    @[proto(tag = 18)] inner: Option[Inner],
+    @[proto(tag = 19)] opt: Option[i32],
+    @[proto(tag = 20)] scores: Map[String, i32],
+    @[proto(tag = 21, key = "int32")] byid: Map[String, Inner],
+    @[proto(tag = 22, kind = "enum")] color: i32,
+    @[proto(tag = 23, kind = "sfixed32", key = "fixed64")] fixed: Map[String, i32],
+    shape: Option[Shape],
+    @[serialization(default)] unknown_fields: serialization.Bytes,
+}
+
+// a type that contains itself, and fields numbered by their position
+@[derive(Serialize, Deserialize, Schema), proto(name = "demo.Node")]
+type Node = { label: String, next: Option[Box[Node]], children: List[Node], weight: u32 }
+
+// a newer version of Node that knows one field more: an old reader keeps it
+@[derive(Serialize, Deserialize, Schema), proto(name = "demo.Node")]
+type Node2 = { label: String, next: Option[Box[Node2]], children: List[Node2], weight: u32, @[proto(tag = 9)] note: String }
+
+@[derive(Serialize, Deserialize, Schema), proto(name = "demo.Node")]
+type OldNode = { label: String, @[serialization(default)] unknown_fields: serialization.Bytes }
+
+fn say(s: String) uses io { io.outln(s.bytes()) }
+
+fn by_hand() -> proto.Registry {
+    let mut r = proto.registry()
+    r.add(proto.message("demo.Inner").field(1, "n", proto.INT32))
+    r.add(proto.message("demo.Person")
+        .field(1, "name", proto.STRING)
+        .field(2, "id", proto.INT32)
+        .field(4, "ok", proto.BOOL)
+        .field(5, "big", proto.UINT64)
+        .field(6, "neg", proto.INT64)
+        .field(7, "zz", proto.SINT32)
+        .field(8, "zz64", proto.SINT64)
+        .field(9, "f32v", proto.FIXED32)
+        .field(10, "sf64", proto.SFIXED64)
+        .field(11, "d", proto.DOUBLE)
+        .field(12, "fl", proto.FLOAT)
+        .field(13, "data", proto.BYTES)
+        .repeated(14, "tags", proto.STRING)
+        .repeated(15, "nums", proto.INT32)
+        .repeated_unpacked(16, "raw", proto.UINT64)
+        .repeated_message(17, "inners", "demo.Inner")
+        .message_field(18, "inner", "demo.Inner")
+        .optional(19, "opt", proto.INT32)
+        .map(20, "scores", proto.STRING, proto.INT32, "")
+        .map(21, "byid", proto.INT32, proto.MESSAGE, "demo.Inner")
+        .field(22, "color", proto.ENUM)
+        .map(23, "fixed", proto.FIXED64, proto.SFIXED32, "")
+        .oneof("shape", List[proto.member(30, "Circle", proto.INT32, ""), proto.member(31, "Name", proto.STRING, ""),
+            proto.member(32, "Boxed", proto.MESSAGE, "demo.Inner"), proto.member(33, "Delta", proto.SINT64, "")]))
+    r
+}
+
+fn same(a: proto.Registry, b: proto.Registry, name: str) -> bool {
+    let x = a.msgs.get(String.from(name))
+    x.is_some() && x == b.msgs.get(String.from(name))
+}
+
+fn no_unknown() -> serialization.Bytes { serialization.Bytes(List.new()) }
+
+fn main() uses io {
+    let reg = proto.schema[Person]()
+    let hand = by_hand()
+    say("messages: {reg.msgs.len()}")
+    let same_person = same(reg, hand, "demo.Person")
+    let same_inner = same(reg, hand, "demo.Inner")
+    say("Person is the hand-built one: {same_person}")
+    say("Inner is the hand-built one: {same_inner}")
+    say("name_of: {proto.name_of[Person]()}")
+
+    let mut scores: Map[String, i32] = Map.new()
+    scores.insert(String.from("a"), 1)
+    let mut byid: Map[String, Inner] = Map.new()
+    byid.insert(String.from("7"), Inner(70, no_unknown()))
+    let mut fixed: Map[String, i32] = Map.new()
+    fixed.insert(String.from("9"), -2)
+    let p = Person(String.from("ada"), 7, true, 18446744073709551615, -1, -1, -2, 9, -9, 1.5, 0.5, serialization.Bytes(List[0 as u8, 255 as u8]),
+        List[String.from("x"), String.from("")], List[1, 300, -1], List[1 as u64, 2 as u64], List[Inner(1, no_unknown()), Inner(0, no_unknown())],
+        Some(Inner(5, no_unknown())), Some(0), scores, byid, 2, fixed, Some(Shape.Delta(-1)), no_unknown())
+    let b = proto.marshal(reg, p).unwrap()
+    say(encoding.hex(b.copy()))
+    let hb = proto.encode(hand, "demo.Person", p).unwrap()
+    say("the hand-built registry writes the same bytes: {b == hb}")
+    let q = proto.unmarshal[Person](reg, b.copy()).unwrap()
+    say("round trip: {q == p}")
+    // each member of the oneof
+    for s in List[Shape.Circle(0), Shape.Name(String.from("n")), Shape.Boxed(Inner(3, no_unknown())), Shape.Delta(64)] {
+        let mut x = Person(String.from(""), 0, false, 0, 0, 0, 0, 0, 0, 0.0, 0.0, no_unknown(), List.new(), List.new(), List.new(), List.new(), None, None, Map.new(), Map.new(), 0, Map.new(), Some(s), no_unknown())
+        let xb = proto.marshal(reg, x).unwrap()
+        let back = proto.unmarshal[Person](reg, xb.copy()).unwrap()
+        say("{encoding.hex(xb)} {back.shape == x.shape}")
+    }
+    // an empty message is no bytes
+    let e = Person(String.from(""), 0, false, 0, 0, 0, 0, 0, 0, 0.0, 0.0, no_unknown(), List.new(), List.new(), List.new(), List.new(), None, None, Map.new(), Map.new(), 0, Map.new(), None, no_unknown())
+    say("empty: {proto.marshal(reg, e).unwrap().len()} bytes")
+
+    // numbers from positions, and a type that contains itself
+    let nreg = proto.schema[Node]()
+    let leaf = Node(String.from("leaf"), None, List.new(), 2)
+    let tree = Node(String.from("root"), Some(Box.new(leaf.copy())), List[leaf.copy(), leaf.copy()], 1)
+    let tb = proto.marshal(nreg, tree).unwrap()
+    say(encoding.hex(tb.copy()))
+    say("tree: {proto.unmarshal[Node](nreg, tb.copy()).unwrap() == tree}")
+    let hand_node = proto.message("demo.Node").field(1, "label", proto.STRING).message_field(2, "next", "demo.Node")
+        .repeated_message(3, "children", "demo.Node").field(4, "weight", proto.UINT32)
+    let mut hreg = proto.registry()
+    hreg.add(hand_node)
+    let same_node = same(nreg, hreg, "demo.Node")
+    say("Node is the hand-built one: {same_node}")
+
+    // a reader that knows less keeps what it does not know
+    let n2 = Node2(String.from("v2"), None, List.new(), 3, String.from("new"))
+    let b2 = proto.marshal(proto.schema[Node2](), n2).unwrap()
+    let oreg = proto.schema[OldNode]()
+    let old = proto.unmarshal[OldNode](oreg, b2.copy()).unwrap()
+    say("old reader: label {old.label}, {old.unknown_fields.data.len()} unknown bytes, written back unchanged: {proto.marshal(oreg, old).unwrap() == b2}")
+
+    // two derived types in one registry
+    let mut both = proto.registry()
+    proto.add_schema[Person](inout both)
+    proto.add_schema[Node](inout both)
+    say("both: {both.msgs.len()} messages")
+    // malformed input is an Err, as with any registry
+    say("truncated: {proto.unmarshal[Person](reg, List[10 as u8, 5 as u8, 97 as u8]).is_err()}")
+}

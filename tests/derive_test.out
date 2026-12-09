@@ -1,0 +1,18 @@
+messages: 2
+Person is the hand-built one: true
+Inner is the hand-built one: true
+name_of: demo.Person
+0a036164611007200128ffffffffffffffffff0130ffffffffffffffffff01380140034d0900000051f7ffffffffffffff59000000000000f83f650000003f6a0200ff72017872007a0d01ac02ffffffffffffffffff018001018001028a010208018a01009201020805980100a201050a01611001aa0106080712020846b00102ba010e09090000000000000015feffffff880201
+the hand-built registry writes the same bytes: true
+round trip: true
+f00100 true
+fa01016e true
+8202020803 true
+88028001 true
+empty: 0 bytes
+0a04726f6f7412080a046c65616620021a080a046c65616620021a080a046c65616620022001
+tree: true
+Node is the hand-built one: true
+old reader: label v2, 7 unknown bytes, written back unchanged: true
+both: 3 messages
+truncated: true

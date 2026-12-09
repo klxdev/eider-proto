@@ -1,0 +1,146 @@
+// The binary wire format against the conformance suite's proto3 test message (TestAllTypesProto3, generated into
+// tests/conformance/ from the descriptor protobuf-go carries) on the cases in tests/conformance/proto3.txt:
+//
+//     <name> x<input, hex> ok x<what Eider writes back, hex> <the same through the record type>
+//     <name> x<input, hex> err - -
+//
+// `ok` or `err` is what the reference implementation (Google's protobuf for Go) does with the input, and every
+// re-encoding in the file was read back by it and found equal to its own parse of the input, unknown fields included
+// (tests/conformance.sh, which also makes the file). The cases follow the categories of the official runner's
+// binary cases (valid data for every type as a singular, repeated, map and oneof field, merging, unknown fields,
+// premature end of input, illegal tags and groups, invalid UTF-8); the runner itself (C++) is not run.
+//
+// Each input goes two ways: through `proto.decode_value` / `encode_value` (the registry alone) and through the
+// generated record type (`decode_test_all_types_proto3`, a `@[derive(Serialize, Deserialize)]` record). Both must
+// refuse what the reference refuses and write the recorded bytes. The fifth column is `=` when the record type writes
+// the same bytes as the registry alone (it differs when a map has several entries: a `Map` has its own order), and
+// `nul` when the record type cannot hold the message: a `string` with U+0000 is valid protobuf, and an Eider `String`
+// cannot contain one, so `decode[T]` is an `Err` there (`decode_value` reads it).
+//
+// With the arguments `emit <cases>` it prints the file instead, from cases made by the oracle
+// (`oracle gen`): the first three columns as they are and Eider's re-encoding as the fourth.
+
+import std.bytes
+import std.env
+import std.encoding
+import std.fs
+import std.io
+import std.serialization
+import std.strings
+import std.utf8
+import proto
+import proto.tests.conformance.google_protobuf_test_messages_proto3 as t3
+
+const MSG: str = "protobuf_test_messages.proto3.TestAllTypesProto3"
+
+fn unx(s: List[u8]) -> List[u8] {
+    if s.len() <= 1 { return List.new() }
+    encoding.unhex(bytes.slice(s, 1, s.len())).unwrap()
+}
+
+fn hexx(b: List[u8]) -> String {
+    let mut s = String.from("x")
+    s.append(encoding.hex(b))
+    s
+}
+
+/// The case's group: its name up to the first dot.
+fn group_of(name: List[u8]) -> String {
+    match bytes.find_byte(name, 46, 0) {
+        Some(i) => String.from_bytes(bytes.slice(name, 0, i)).unwrap()
+        None => String.from_bytes(name.copy()).unwrap()
+    }
+}
+
+fn by_value(reg: proto.Registry, wire: List[u8]) -> Result[List[u8], serialization.Error] {
+    let v = proto.decode_value(reg, MSG, wire)?
+    proto.encode_value(reg, MSG, v)
+}
+
+fn by_type(reg: proto.Registry, wire: List[u8]) -> Result[List[u8], serialization.Error] {
+    let m = t3.decode_test_all_types_proto3(reg, wire)?
+    t3.encode_test_all_types_proto3(reg, m)
+}
+
+fn main() uses io, fs {
+    let a = env.args()
+    let emit = a.len() > 2
+    let reg = t3.registry()
+    let text = if emit { fs.read(a[2].copy()).unwrap() } else { fs.read("tests/conformance/proto3.txt".bytes()).unwrap() }
+    let mut groups: List[String] = List.new()
+    let mut valid: Map[String, i32] = Map.new()
+    let mut refused: Map[String, i32] = Map.new()
+    let mut bad = 0
+    let mut n_ok = 0
+    let mut n_err = 0
+    let mut nul = 0
+    for line in bytes.lines(text) {
+        let parts = bytes.split(line, 32)
+        if parts.len() < 4 || parts[0][0] == 35 { continue }
+        let name = String.from_bytes(parts[0].copy()).unwrap()
+        let wire = unx(parts[1].copy())
+        let want_ok = bytes.eq(parts[2], "ok".bytes())
+        let g = group_of(parts[0].copy())
+        if !valid.contains(g.copy()) {
+            groups.push(g.copy())
+            valid.insert(g.copy(), 0)
+            refused.insert(g.copy(), 0)
+        }
+        let r1 = by_value(reg, wire.copy())
+        let r2 = by_type(reg, wire.copy())
+        let mut col = String.from("-")
+        let mut col2 = String.from("-")
+        let mut why = String.from("")
+        match r1 {
+            Ok(b1) => {
+                if !want_ok { why = String.from("accepted, the reference refuses it") } else {
+                    col = hexx(b1.copy())
+                    match r2 {
+                        Ok(b2) => { col2 = if bytes.eq(b1, b2) { String.from("=") } else { hexx(b2) } }
+                        Err(e) => {
+                            let msg = utf8.lossy(serialization.error_text(e))
+                            if strings.contains(msg, "with a NUL character") {
+                                col2 = String.from("nul")
+                                nul += 1
+                            } else {
+                                why = String.from("the typed decoder refuses it: ")
+                                why.append(msg)
+                            }
+                        }
+                    }
+                    if !emit && why.len() == 0 && (!bytes.eq(parts[3], col.bytes()) || !bytes.eq(parts[4], col2.bytes())) { why = String.from("the re-encoding is not the recorded one") }
+                }
+            }
+            Err(e) => {
+                if want_ok {
+                    why = String.from("refused: ")
+                    why.append(utf8.lossy(serialization.error_text(e)))
+                } else if r2.is_ok() { why = String.from("the typed decoder accepts it, the reference refuses it") }
+            }
+        }
+        if why.len() > 0 {
+            bad += 1
+            io.errln("FAIL {name}: {why}".bytes())
+            if !emit { io.outln("FAIL {name}: {why}".bytes()) }
+        }
+        if want_ok {
+            n_ok += 1
+            valid.insert(g.copy(), valid.get(g.copy()).unwrap_or(0) + 1)
+        } else {
+            n_err += 1
+            refused.insert(g.copy(), refused.get(g.copy()).unwrap_or(0) + 1)
+        }
+        if emit {
+            let verdict = if want_ok { "ok" } else { "err" }
+            io.outln("{name} {hexx(wire)} {verdict} {col} {col2}".bytes())
+        }
+    }
+    if emit { return }
+    for g in groups {
+        let v = valid.get(g.copy()).unwrap_or(0)
+        let r = refused.get(g.copy()).unwrap_or(0)
+        io.outln("{g}: {v} valid, {r} refused".bytes())
+    }
+    io.outln("valid inputs the record type cannot hold (a string with U+0000): {nul}".bytes())
+    io.outln("proto3 binary: {n_ok + n_err} cases, {n_ok} valid, {n_err} that must be refused, {bad} wrong".bytes())
+}

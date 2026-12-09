@@ -3,6 +3,15 @@
 eider-proto's versions (semver). Before 1.0 the MAJOR.MINOR is the Eider toolchain's it goes
 with (`eider` in eider.toml), the PATCH its own.
 
+## 0.10.1
+
+Additions, and one decoder fix (eider-lang#32). Nothing that built with 0.10.0 changes.
+
+- **`@[derive(Schema)]`**: a record's registry from the record. `@[proto(name = "pkg.Message")]` on the type; `@[proto(tag = N)]` on a field, with `kind` (`sint32`, `sfixed32`, `enum`, `sint64`, `sfixed64`, `fixed32`, `fixed64`, `float`), `key` (a map's key type) and `unpacked`; a field without a `tag` has its position as its number. `proto.schema[T]()`, `proto.add_schema[T](inout reg)`, `proto.name_of[T]()`, `proto.marshal(reg, x)` and `proto.unmarshal[T](reg, bytes)`. Nested records, `Option`, `List`, `Map[String, V]`, `Box`, and oneofs (an `Option` of an enum that derives `Schema`, each variant with a `tag` and one field `value`). What cannot be a schema (no `name`, a number used twice, a `kind` that does not fit) traps when the schema is built. Test: `tests/derive_test`.
+- **Conformance with the reference implementation**: `tests/conformance_test` runs 1970 inputs for the conformance suite's proto3 test message (`TestAllTypesProto3`), 1555 valid and 415 that must be refused, through the registry and through the generated record type. `tests/conformance.sh` has Google's protobuf for Go (1.35.2) generate them, decide each one and read back everything Eider writes: all equal. The official runner, JSON, text format and proto2 are not covered (README, "Conformance").
+- **Fix**: field number 0 (or one past 2^29 - 1) inside an unknown group was accepted and kept; it is now an `Err`, as at the top level. Found by the conformance cases.
+- **`proto/wkt`**: `google/protobuf/struct.proto` (`Struct`, `Value`, `ListValue`, `NullValue`), so files that import it generate.
+
 ## 0.10.0
 
 For Eider 0.10: the version and the `eider` series move to 0.10 with the toolchain; no source changes.
