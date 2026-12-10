@@ -1,0 +1,248 @@
+// ProtoJSON (proto/protojson) for records that derive their schema: what is written, what is read, the options,
+// enum names from an `Extra`, the well-known types by their names, and what is refused. (The mapping itself is held
+// to the official conformance runner's cases by examples/conformance/tests/replay_test.ei.)
+
+import std.encoding
+import std.io
+import std.serialization
+import std.utf8
+import proto
+import proto.protojson
+
+@[derive(Serialize, Deserialize, Schema), proto(name = "demo.Inner")]
+type Inner = { n: i32, @[serialization(default)] unknown_fields: serialization.Bytes }
+
+type Color = | RED | GREEN | @[proto(tag = 5)] BLUE
+
+@[derive(Serialize, Deserialize, Schema)]
+type Shape =
+    | @[proto(tag = 30)] Circle(value: i32)
+    | @[proto(tag = 31)] ShapeName(value: String)
+    | @[proto(tag = 32)] Boxed(value: Inner)
+    | @[proto(tag = 33, kind = "enum")] Tint(value: i32)
+
+@[derive(Serialize, Deserialize, Schema), proto(name = "google.protobuf.Timestamp")]
+type Timestamp = { seconds: i64, nanos: i32 }
+
+@[derive(Serialize, Deserialize, Schema), proto(name = "google.protobuf.Duration")]
+type Duration = { seconds: i64, nanos: i32 }
+
+@[derive(Serialize, Deserialize, Schema), proto(name = "google.protobuf.FieldMask")]
+type FieldMask = { paths: List[String] }
+
+@[derive(Serialize, Deserialize, Schema), proto(name = "google.protobuf.Any")]
+type Any = { type_url: String, value: serialization.Bytes }
+
+@[derive(Serialize, Deserialize, Schema), proto(name = "demo.Person")]
+type Person = {
+    @[proto(tag = 1)] full_name: String,
+    @[proto(tag = 2)] id: i32,
+    @[proto(tag = 3)] ok: bool,
+    @[proto(tag = 4)] big: u64,
+    @[proto(tag = 5)] neg: i64,
+    @[proto(tag = 6, kind = "fixed32")] f32v: u32,
+    @[proto(tag = 7)] d: f64,
+    @[proto(tag = 8, kind = "float")] fl: f64,
+    @[proto(tag = 9)] data: serialization.Bytes,
+    @[proto(tag = 10)] tags: List[String],
+    @[proto(tag = 11)] big_nums: List[i64],
+    @[proto(tag = 12)] inners: List[Inner],
+    @[proto(tag = 13)] inner: Option[Inner],
+    @[proto(tag = 14)] opt: Option[i32],
+    @[proto(tag = 15)] scores: Map[String, i32],
+    @[proto(tag = 16, key = "int64")] by_id: Map[String, Inner],
+    @[proto(tag = 17, key = "bool")] flags: Map[String, String],
+    @[proto(tag = 18, kind = "enum", enum_type = "demo.Color")] color: i32,
+    @[proto(tag = 19, kind = "enum", enum_type = "demo.Color")] colors: List[i32],
+    @[proto(tag = 20, json = "createdAt")] created: Option[Timestamp],
+    @[proto(tag = 21)] ttl: Option[Duration],
+    @[proto(tag = 22)] extra: Option[Any],
+    @[proto(tag = 23)] mask: Option[FieldMask],
+    shape: Option[Shape],
+    @[serialization(default)] unknown_fields: serialization.Bytes,
+}
+
+fn say(s: String) uses io { io.outln(s.bytes()) }
+
+fn text(r: Result[List[u8], serialization.Error]) -> String {
+    match r {
+        Ok(b) => utf8.lossy(b)
+        Err(e) => {
+            let mut s = String.from("Err: ")
+            s.append(utf8.lossy(serialization.error_text(e)))
+            s
+        }
+    }
+}
+
+fn show(label: str, s: String) uses io {
+    let mut l = String.from(label)
+    l.push_str(": ")
+    l.append(s)
+    io.outln(l.bytes())
+}
+
+fn empty() -> Person {
+    Person(String.from(""), 0, false, 0, 0, 0, 0.0, 0.0, serialization.Bytes(List.new()), List.new(), List.new(), List.new(), None, None, Map.new(), Map.new(), Map.new(), 0, List.new(), None, None, None, None, None, serialization.Bytes(List.new()))
+}
+
+fn sample() -> Person {
+    let mut p = empty()
+    p.full_name = String.from("Ada \"L\"\n")
+    p.id = -7
+    p.ok = true
+    p.big = 18446744073709551615
+    p.neg = -9007199254740993
+    p.f32v = 4294967295
+    p.d = 0.1
+    p.fl = 1.5
+    p.data = serialization.Bytes(List[0, 255, 254, 62])
+    p.tags = List[String.from("a"), String.from("é")]
+    p.big_nums = List[1, -2]
+    p.inners = List[Inner(1, serialization.Bytes(List.new())), Inner(0, serialization.Bytes(List.new()))]
+    p.inner = Some(Inner(0, serialization.Bytes(List.new())))
+    p.opt = Some(0)
+    p.scores.insert(String.from("x"), 3)
+    p.by_id.insert(String.from("-5"), Inner(2, serialization.Bytes(List.new())))
+    p.flags.insert(String.from("true"), String.from("yes"))
+    p.color = 1
+    p.colors = List[0, 5, 9]
+    p.created = Some(Timestamp(1700000000, 120000000))
+    p.ttl = Some(Duration(-1, -500000000))
+    p.shape = Some(ShapeName(String.from("sq")))
+    p
+}
+
+/// Reads `json` as a Person and writes it again, or says why not.
+fn reread(reg: proto.Registry, ex: proto.Extra, json: str) -> String {
+    let r: Result[Person, serialization.Error] = protojson.decode(reg, ex, "demo.Person", json.bytes())
+    match r {
+        Ok(p) => text(protojson.encode(reg, ex, "demo.Person", p))
+        Err(e) => {
+            let mut s = String.from("Err: ")
+            s.append(utf8.lossy(serialization.error_text(e)))
+            s
+        }
+    }
+}
+
+fn main() uses io {
+    let reg = proto.schema[Person]()
+    let none = proto.extra()
+    say("empty: {text(protojson.marshal(reg, empty()))}")
+    let p = sample()
+    // without an Extra: enums are numbers, and a field's key is the lowerCamelCase of its name
+    let j = protojson.marshal(reg, p).unwrap()
+    say(utf8.lossy(j))
+    let back = protojson.unmarshal[Person](reg, j).unwrap()
+    say("round trip: {back == p}")
+    say("the same bytes as the wire format's round trip: {proto.marshal(reg, back).unwrap() == proto.marshal(reg, p).unwrap()}")
+
+    // with one: enum names, the JSON name of `created`, the enum of a oneof's member
+    let mut ex = proto.extra()
+    proto.add_enum_type[Color](inout ex, "demo.Color", false)
+    proto.add_extra[Person](inout ex)
+    ex.set_enum("demo.Person", 33, "demo.Color")
+    let e = ex.find_enum("demo.Color".bytes()).unwrap()
+    let blue = e.number_of("BLUE".bytes()).unwrap()
+    say("demo.Color: {e.values.len()} values, BLUE = {blue}, 1 is {utf8.lossy(e.name_of(1).unwrap())}")
+    say(text(protojson.encode(reg, ex, "demo.Person", p)))
+    let mut q = empty()
+    q.shape = Some(Tint(5))
+    say(text(protojson.encode(reg, ex, "demo.Person", q)))
+    let mut opt = protojson.options()
+    opt.enum_numbers = true
+    show("enum_numbers", text(protojson.encode_with(reg, ex, "demo.Person", q, opt)))
+    opt = protojson.options()
+    opt.proto_names = true
+    show("proto_names", text(protojson.encode_with(reg, ex, "demo.Person", p, opt)))
+    opt = protojson.options()
+    opt.emit_defaults = true
+    show("emit_defaults", text(protojson.encode_with(reg, ex, "demo.Person", empty(), opt)))
+
+    // what is read
+    show("names", reread(reg, ex, r#"{"full_name": "a", "bigNums": ["1", 2], "createdAt": "1970-01-01T00:00:01+01:00", "shape_name": "s"}"#))
+    show("numbers", reread(reg, ex, r#"{"id": "-7", "big": 1.8446744073709551615e19, "neg": "-1e3", "f32v": 1.0, "d": "1.5", "fl": "Infinity", "opt": 2e0}"#))
+    show("base64 (URL-safe, unpadded)", reread(reg, ex, r#"{"data": "AP_-Pg"}"#))
+    show("base64 (standard, padded)", reread(reg, ex, r#"{"data": "AP/+Pg=="}"#))
+    show("enums", reread(reg, ex, r#"{"color": "BLUE", "colors": [1, "RED", 77], "tint": "GREEN"}"#))
+    show("null", reread(reg, ex, r#"{"id": null, "tags": null, "scores": null, "inner": null, "circle": null, "shapeName": "x", "opt": null}"#))
+    show("maps", reread(reg, ex, r#"{"byId": {"12": {"n": 1}}, "flags": {"false": "no"}}"#))
+    show("escapes", reread(reg, ex, r#"{"fullName": "\u00e9\ud83d\ude00\t\u0001/"}"#))
+
+    // what is refused
+    say(reread(reg, ex, r#"{"nope": 1}"#))
+    say(reread(reg, ex, r#"{"id": 1, "id": 2}"#))
+    say(reread(reg, ex, r#"{"fullName": "a", "full_name": "b"}"#))
+    say(reread(reg, ex, r#"{"circle": 1, "shapeName": "x"}"#))
+    say(reread(reg, ex, r#"{"id": 2147483648}"#))
+    say(reread(reg, ex, r#"{"id": 0.5}"#))
+    say(reread(reg, ex, r#"{"big": -1}"#))
+    say(reread(reg, ex, r#"{"fl": 3.5e38}"#))
+    say(reread(reg, ex, r#"{"ok": "true"}"#))
+    say(reread(reg, ex, r#"{"tags": ["a", null]}"#))
+    say(reread(reg, ex, r#"{"scores": {"a": null}}"#))
+    say(reread(reg, ex, r#"{"byId": {"x": {}}}"#))
+    say(reread(reg, ex, r#"{"color": "PURPLE"}"#))
+    say(reread(reg, ex, r#"{"data": "a"}"#))
+    say(reread(reg, ex, r#"{"createdAt": "2023-11-14t22:13:20Z"}"#))
+    say(reread(reg, ex, r#"{"ttl": "1.5"}"#))
+    say(reread(reg, ex, r#"{"id": 1,}"#))
+    say(reread(reg, ex, r#"{"fullName": "\ud800"}"#))
+    say(reread(reg, ex, r#"{'id': 1}"#))
+    say(reread(reg, ex, r#"{"inners": [[[[[1]]]]]}"#))
+    opt = protojson.options()
+    opt.ignore_unknown = true
+    let lax: Result[Person, serialization.Error] = protojson.decode_with(reg, ex, "demo.Person", r#"{"nope": {"a": [1]}, "color": "PURPLE", "colors": ["RED", "PURPLE", "BLUE"], "id": 4}"#.bytes(), opt)
+    show("ignore_unknown", text(protojson.encode(reg, ex, "demo.Person", lax.unwrap())))
+
+    // an Any holds a message of the registry
+    let mut a = empty()
+    a.extra = Some(Any(String.from("type.googleapis.com/demo.Inner"), serialization.Bytes(proto.marshal(reg, Inner(9, serialization.Bytes(List.new()))).unwrap())))
+    let aj = protojson.encode(reg, ex, "demo.Person", a).unwrap()
+    say(utf8.lossy(aj))
+    let ab = protojson.decode[Person, str](reg, ex, "demo.Person", aj).unwrap()
+    say("Any round trip: {ab == a}")
+    a.extra = Some(Any(String.from("type.googleapis.com/google.protobuf.Duration"), serialization.Bytes(proto.marshal(reg, Duration(3, 1000)).unwrap())))
+    let dj = protojson.encode(reg, ex, "demo.Person", a).unwrap()
+    say(utf8.lossy(dj))
+    let db = protojson.decode[Person, str](reg, ex, "demo.Person", dj).unwrap()
+    say("Any of a Duration round trip: {db == a}")
+    say(reread(reg, ex, r#"{"extra": {"@type": "type.googleapis.com/demo.Missing"}}"#))
+    say(reread(reg, ex, r#"{"extra": {"n": 1}}"#))
+    a.extra = Some(Any(String.from("type.googleapis.com/demo.Inner"), serialization.Bytes(List[255])))
+    say(text(protojson.encode(reg, ex, "demo.Person", a)))
+
+    // a time out of range has no JSON form (the first instant of year 1 has one)
+    let mut t = empty()
+    t.created = Some(Timestamp(253402300800, 0))
+    say(text(protojson.encode(reg, ex, "demo.Person", t)))
+    t.created = Some(Timestamp(-62135596800, 1))
+    say(text(protojson.encode(reg, ex, "demo.Person", t)))
+    t.created = None
+    t.ttl = Some(Duration(1, -1))
+    say(text(protojson.encode(reg, ex, "demo.Person", t)))
+
+    // a FieldMask is its paths in lowerCamelCase; a path that would not read back is not written
+    t.ttl = None
+    t.mask = Some(FieldMask(List[String.from("user.display_name"), String.from("photo")]))
+    let mj = protojson.encode(reg, ex, "demo.Person", t.copy()).unwrap()
+    say(utf8.lossy(mj.copy()))
+    let mb = protojson.decode[Person, str](reg, ex, "demo.Person", mj).unwrap()
+    say("FieldMask round trip: {mb == t}")
+    t.mask = Some(FieldMask(List[String.from("displayName")]))
+    say(text(protojson.encode(reg, ex, "demo.Person", t.copy())))
+    t.mask = Some(FieldMask(List[String.from("x y")]))
+    say(text(protojson.encode(reg, ex, "demo.Person", t)))
+    say(reread(reg, ex, r#"{"mask": "a_b"}"#))
+
+    // the wire format to JSON and back, without a type
+    let wire = proto.marshal(reg, p).unwrap()
+    let wj = protojson.from_wire(reg, ex, "demo.Person", wire.copy(), protojson.options()).unwrap()
+    let same_json = wj == protojson.encode(reg, ex, "demo.Person", p).unwrap()
+    say("from_wire is encode: {same_json}")
+    let same_wire = protojson.to_wire(reg, ex, "demo.Person", wj, protojson.options()).unwrap() == wire
+    say("to_wire: {same_wire}")
+    show("json_name", utf8.lossy(proto.json_name("foo_bar__baz_2x".bytes())))
+    show("json_name", utf8.lossy(proto.json_name("type_".bytes())))
+}

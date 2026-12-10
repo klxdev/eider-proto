@@ -1,0 +1,62 @@
+// A testee for protobuf's conformance test runner (conformance_test_runner, github.com/protocolbuffers/protobuf,
+// conformance/): it reads ConformanceRequest messages from stdin, each after its length (4 bytes, little-endian),
+// and writes a ConformanceResponse the same way, until stdin ends. What it answers is examples/conformance/handler.ei.
+//
+//   eiderc build examples/conformance/testee.ei -o testee
+//   conformance_test_runner --enforce_recommended ./testee
+//
+// (`sh tests/runner.sh` does both when it finds the runner.) With the argument `record <file>` it also writes every
+// request and its response to <file>, one pair of hex strings per line: tests/conformance/runner.txt is that file
+// from a run in which the runner accepted every response, and examples/conformance/tests/replay_test.ei holds the
+// library to it.
+
+import std.encoding
+import std.env
+import std.fs
+import std.io
+import proto
+import proto.examples.conformance.handler
+
+fn read_exact(n: usize) -> Option[List[u8]] uses io {
+    let mut out: List[u8] = List.new()
+    while out.len() < n {
+        let chunk = match io.read((n - out.len()) as i64) {
+            Ok(x) => x
+            Err(e) => { return None }
+        }
+        if chunk.len() == 0 { return None }
+        out.extend(chunk)
+    }
+    Some(out)
+}
+
+fn main() uses io, fs {
+    let a = env.args()
+    let record = a.len() > 2 && a[1] == "record".bytes()
+    let mut log: List[u8] = List.new()
+    let creg = handler.request_registry()
+    let s = handler.schema()
+    while true {
+        let head = match read_exact(4) {
+            Some(x) => x
+            None => { break }
+        }
+        let n = (head[0] as usize) | ((head[1] as usize) << (8 as usize)) | ((head[2] as usize) << (16 as usize)) | ((head[3] as usize) << (24 as usize))
+        let req = match read_exact(n) {
+            Some(x) => x
+            None => { break }
+        }
+        let resp = handler.answer(creg, s, req)
+        if record {
+            log.extend(encoding.hex(req).bytes())
+            log.push(32)
+            log.extend(encoding.hex(resp).bytes())
+            log.push(10)
+        }
+        let mut out: List[u8] = List.new()
+        proto.put_fixed32(inout out, resp.len() as u32)
+        out.extend(resp)
+        io.out(out)
+    }
+    if record { fs.write(a[2].copy(), log).unwrap() }
+}

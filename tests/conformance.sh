@@ -14,8 +14,11 @@
 # printing of the descriptor (tests/conformance/test_messages_proto3.desc.hex, from protobuf-go's
 # internal/testprotos/conformance/test_messages_proto3.pb.go with `oracle extract`).
 #
-# The official runner (conformance_test_runner, C++) is not used, and neither are its JSON, text format, proto2 and
-# editions cases: eider-proto has no ProtoJSON or text format and reads proto3.
+# ProtoJSON (proto/protojson) is checked on the same valid inputs, live: protobuf-go's protojson must read the JSON
+# Eider writes for each as the input's message (without its unknown fields), and Eider must read protobuf-go's JSON as
+# that message too. A message protobuf-go has no JSON for must have none here.
+#
+# The official runner (conformance_test_runner, C++) is tests/runner.sh.
 here=$(cd "$(dirname "$0")/.." && pwd -P)
 cd "$here" || exit 1
 C=tests/conformance
@@ -42,6 +45,10 @@ fi
 ei run tests/conformance_test.ei emit "$T/cases" > "$T/out" 2> "$T/err" || { echo "FAIL conformance: eider"; head -5 "$T/err"; exit 1; }
 if [ -s "$T/err" ]; then echo "FAIL conformance: Eider and the reference disagree"; head -20 "$T/err"; fail=1; fi
 if out=$("$T/oracle" check $C/test_messages_proto3.desc.hex $MSG "$T/out" 2>&1); then echo "ok   conformance: $out"; else echo "FAIL conformance:"; echo "$out" | head -20; fail=1; fi
+# ProtoJSON, both ways, for the valid inputs: the reference reads Eider's JSON, Eider reads the reference's (not recorded)
+"$T/oracle" json $C/test_messages_proto3.desc.hex $MSG "$T/out" > "$T/json" || { echo "FAIL conformance: oracle json"; exit 1; }
+ei run tests/conformance_test.ei json "$T/json" > "$T/jsonout" 2> "$T/jsonerr" || { echo "FAIL conformance: eider (json)"; head -5 "$T/jsonerr"; exit 1; }
+if out=$("$T/oracle" jsoncheck $C/test_messages_proto3.desc.hex $MSG "$T/jsonout" 2>&1); then echo "ok   conformance: $out"; else echo "FAIL conformance (JSON):"; echo "$out" | cut -c1-600 | head -30; fail=1; fi
 if [ "$1" = record ] && [ $fail = 0 ]; then
   cp "$T/out" $C/proto3.txt
   echo "recorded $C/proto3.txt"

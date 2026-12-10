@@ -1,0 +1,256 @@
+// proto2, where it differs from proto3 on the wire: groups (in the registry), and what an `Extra` says of a schema:
+// `required`, closed enums, declared defaults. By hand, from a derived record, and from a descriptor (proto/reflect:
+// the conformance suite's proto2 test message, with its groups, defaults and extensions).
+
+import std.bytes
+import std.encoding
+import std.fs
+import std.io
+import std.serialization
+import std.utf8
+import proto
+import proto.protojson
+import proto.reflect
+
+@[derive(Serialize, Deserialize, Schema), proto(name = "demo.Point")]
+type Point = { @[proto(tag = 1, required)] x: i32, @[proto(tag = 2)] y: Option[i32], @[serialization(default)] unknown_fields: serialization.Bytes }
+
+@[derive(Serialize, Deserialize, Schema), proto(name = "demo.Line")]
+type Line = {
+    @[proto(tag = 1, required)] from: Option[Point],
+    @[proto(tag = 2, kind = "group")] via: Option[Point],
+    @[proto(tag = 3, kind = "group")] more: List[Point],
+    @[proto(tag = 4, kind = "enum", enum_type = "demo.Style")] style: Option[i32],
+    @[proto(tag = 5, kind = "enum", enum_type = "demo.Style")] styles: List[i32],
+    @[serialization(default)] unknown_fields: serialization.Bytes,
+}
+
+type Style = | @[proto(tag = 1)] SOLID | @[proto(tag = 2)] DASHED
+
+fn say(s: String) uses io { io.outln(s.bytes()) }
+
+fn show(label: str, r: Result[List[u8], serialization.Error]) uses io {
+    let mut l = String.from(label)
+    l.push_str(": ")
+    match r {
+        Ok(b) => { l.append(encoding.hex(b)) }
+        Err(e) => {
+            l.push_str("Err: ")
+            l.append(utf8.lossy(serialization.error_text(e)))
+        }
+    }
+    io.outln(l.bytes())
+}
+
+/// Hex (spaces between fields are skipped) as bytes.
+fn unx(h: str) -> List[u8] {
+    let mut t: List[u8] = List.new()
+    for c in h.bytes() {
+        if c != 32 { t.push(c) }
+    }
+    encoding.unhex(t).unwrap()
+}
+
+fn why(r: Result[Line, serialization.Error]) -> String {
+    match r {
+        Ok(x) => String.from("accepted")
+        Err(e) => utf8.lossy(serialization.error_text(e))
+    }
+}
+
+fn nothing() -> serialization.Bytes { serialization.Bytes(List.new()) }
+
+/// Decodes and encodes again through the registry alone.
+fn again(reg: proto.Registry, ex: proto.Extra, msg: str, wire: List[u8]) -> Result[List[u8], serialization.Error] {
+    proto.encode_value_ex(reg, ex, msg, proto.decode_value_ex(reg, ex, msg, wire)?)
+}
+
+fn member_text(v: serialization.Value, k: str) -> String {
+    match serialization.member(v, k) {
+        Some(serialization.VNull) => String.from("null")
+        Some(serialization.VInt(n)) => String.from_int(n)
+        Some(serialization.VUint(n)) => String.from_int(n as i64)
+        Some(serialization.VBool(b)) => { if b { String.from("true") } else { String.from("false") } }
+        Some(serialization.VFloat(f)) => f.to_string()
+        Some(serialization.VStr(s)) => utf8.lossy(s)
+        Some(serialization.VBytes(s)) => encoding.hex(s)
+        Some(serialization.VList(xs)) => "a list of {xs.len()}"
+        Some(serialization.VMap(xs)) => "a map of {xs.len()}"
+        _ => String.from("-")
+    }
+}
+
+fn main() uses io, fs {
+    // ---- by hand ----
+    let mut reg = proto.registry()
+    reg.add(proto.message("t.Inner").field(1, "a", proto.INT32))
+    reg.add(proto.message("t.M")
+        .field(1, "id", proto.INT32)
+        .optional(2, "name", proto.STRING)
+        .field(3, "level", proto.INT32)
+        .optional(4, "kind", proto.ENUM)
+        .repeated(5, "kinds", proto.ENUM)
+        .repeated_unpacked(6, "loose", proto.ENUM)
+        .map(7, "by_name", proto.STRING, proto.ENUM, "")
+        .group_field(8, "g", "t.Inner")
+        .repeated_group(9, "gs", "t.Inner")
+        .message_field(10, "inner", "t.Inner")
+        .oneof("pick", List[proto.member(11, "kind_pick", proto.ENUM, ""), proto.member(12, "group_pick", proto.GROUP, "t.Inner"), proto.member(13, "text_pick", proto.STRING, "")]))
+    let mut ex = proto.extra()
+    ex.add_enum(proto.enum_type("t.Kind", true).value("ONE", 1).value("TWO", 2))
+    ex.require("t.M", 1)
+    ex.set_default("t.M", 3, serialization.VInt(5))
+    ex.set_enum("t.M", 4, "t.Kind")
+    ex.set_enum("t.M", 5, "t.Kind")
+    ex.set_enum("t.M", 6, "t.Kind")
+    ex.set_enum("t.M", 7, "t.Kind")
+    ex.set_enum("t.M", 11, "t.Kind")
+
+    // required: a message without field 1 is refused; a zero is written
+    show("required, missing", again(reg, ex, "t.M", unx("1800")))
+    show("required, zero", again(reg, ex, "t.M", unx("0800")))
+    show("required, missing, without the Extra", again(reg, proto.extra(), "t.M", unx("1800")))
+    let mut no_id: List[serialization.Entry] = List.new()
+    no_id.push(serialization.Entry("name".bytes(), serialization.VStr("n".bytes())))
+    show("required, not given to the encoder", proto.encode_value_ex(reg, ex, "t.M", serialization.VMap(no_id)))
+
+    // a declared default: read when absent, not written when it is the value, and a zero is written
+    let v = proto.decode_value_ex(reg, ex, "t.M", unx("0801")).unwrap()
+    let t1 = member_text(v, "level")
+    let t2 = member_text(v, "name")
+    say("default: level reads {t1}, name {t2}")
+    show("default, written back", proto.encode_value_ex(reg, ex, "t.M", v))
+    show("default, zero", again(reg, ex, "t.M", unx("08011800")))
+    show("default, five", again(reg, ex, "t.M", unx("08011805")))
+    let dv = proto.default_value(ex, "t.M".bytes(), 3, proto.INT32)
+    let dn = proto.default_value(ex, "t.M".bytes(), 2, proto.STRING)
+    say("default_value: {dv == serialization.VInt(5)} {dn == serialization.VStr(List.new())}")
+
+    // a closed enum: a number it does not have stays an unknown field
+    let c = proto.decode_value_ex(reg, ex, "t.M", unx("0801 2002")).unwrap()
+    let t3 = member_text(c, "kind")
+    say("closed, known: kind {t3}")
+    let u = proto.decode_value_ex(reg, ex, "t.M", unx("0801 2007")).unwrap()
+    let t4 = member_text(u, "kind")
+    let t5 = member_text(u, "unknown_fields")
+    say("closed, unknown: kind {t4}, unknown_fields {t5}")
+    show("closed, unknown, written back", proto.encode_value_ex(reg, ex, "t.M", u))
+    let o = proto.decode_value(reg, "t.M", unx("0801 2007")).unwrap()
+    let t6 = member_text(o, "kind")
+    say("open (no Extra): kind {t6}")
+    // repeated: packed (1, 7, 2), then unpacked 9 and 2; the loose field 6: 1, 8
+    let r = proto.decode_value_ex(reg, ex, "t.M", unx("0801 2a03010702 2809 2802 3001 3008")).unwrap()
+    let t7 = member_text(r, "kinds")
+    let t8 = member_text(r, "loose")
+    let t9 = member_text(r, "unknown_fields")
+    say("closed, repeated: kinds {t7}, loose {t8}, unknown_fields {t9}")
+    show("closed, repeated, written back", proto.encode_value_ex(reg, ex, "t.M", r))
+    // a map: the entry {"a": 1} is kept, {"b": 9} is unknown as a whole
+    let m = proto.decode_value_ex(reg, ex, "t.M", unx("0801 3a050a01611001 3a050a01621009")).unwrap()
+    let t10 = member_text(m, "by_name")
+    let t11 = member_text(m, "unknown_fields")
+    say("closed, map: by_name {t10}, unknown_fields {t11}")
+    // a oneof: an unknown number does not replace the member that is set
+    let p = proto.decode_value_ex(reg, ex, "t.M", unx("0801 6a0178 5809")).unwrap()
+    show("closed, oneof, written back", proto.encode_value_ex(reg, ex, "t.M", p))
+    let t12 = utf8.lossy(protojson.encode_value(reg, ex, "t.M", p, protojson.options()).unwrap())
+    say("closed, oneof as JSON: {t12}")
+
+    // groups: a field, a repeated field, a member of a oneof; a group for a field that is not one stays unknown
+    let g = unx("0801 43 0803 44 4b 0801 4c 4b 4c 63 0807 64 53 0809 54")
+    let gv = proto.decode_value_ex(reg, ex, "t.M", g.copy()).unwrap()
+    let t13 = member_text(gv, "g")
+    let t14 = member_text(gv, "gs")
+    let t15 = member_text(gv, "unknown_fields")
+    say("groups: g {t13}, gs {t14}, unknown_fields {t15}")
+    show("groups, written back", proto.encode_value_ex(reg, ex, "t.M", gv))
+    let t16 = utf8.lossy(protojson.encode_value(reg, ex, "t.M", gv, protojson.options()).unwrap())
+    say("groups as JSON: {t16}")
+    show("two encodings of a group are merged", again(reg, ex, "t.M", unx("0801 43 0803 44 43 44")))
+    show("a group field as a length-delimited field is unknown", again(reg, ex, "t.M", unx("0801 42020803")))
+    show("a group that ends with another number", again(reg, ex, "t.M", unx("0801 43 0803 4c")))
+    show("a group that does not end", again(reg, ex, "t.M", unx("0801 43 0803")))
+    show("a group cut short inside a field", again(reg, ex, "t.M", unx("0801 43 08 44")))
+
+    // JSON: a required field must be there
+    let jr = protojson.decode_value(reg, ex, "t.M", r#"{"name": "n"}"#.bytes(), protojson.options())
+    say("JSON without the required field: {jr.is_err()}")
+    let jo = protojson.decode_value(reg, ex, "t.M", r#"{"id": 0, "kind": "TWO", "g": {"a": 1}, "gs": [{}], "groupPick": {"a": 2}}"#.bytes(), protojson.options()).unwrap()
+    show("JSON to the wire", proto.encode_value_ex(reg, ex, "t.M", jo.copy()))
+    let t17 = utf8.lossy(protojson.encode_value(reg, ex, "t.M", jo, protojson.options()).unwrap())
+    say("and back: {t17}")
+
+    // ---- a derived record ----
+    let dreg = proto.schema[Line]()
+    let mut dex = proto.extra()
+    proto.add_extra[Point](inout dex)
+    proto.add_extra[Line](inout dex)
+    proto.add_enum_type[Style](inout dex, "demo.Style", true)
+    let hand = proto.message("demo.Line").message_field(1, "from", "demo.Point").group_field(2, "via", "demo.Point")
+        .repeated_group(3, "more", "demo.Point").optional(4, "style", proto.ENUM).repeated(5, "styles", proto.ENUM)
+    let t18 = dreg.msgs.get(String.from("demo.Line")) == Some(hand)
+    say("the derived Line is the hand-built one: {t18}")
+    let line = Line(Some(Point(0, None, nothing())), Some(Point(1, Some(2), nothing())), List[Point(3, None, nothing())], Some(2), List[1, 2], nothing())
+    let lw = proto.encode_ex(dreg, dex, "demo.Line", line.copy()).unwrap()
+    say("Line: {encoding.hex(lw.copy())}")
+    let lb = proto.decode_ex[Line, str](dreg, dex, "demo.Line", lw).unwrap()
+    say("round trip: {lb == line}")
+    let t19 = utf8.lossy(protojson.encode(dreg, dex, "demo.Line", line.copy()).unwrap())
+    say("as JSON: {t19}")
+    let without: Result[Line, serialization.Error] = proto.decode_ex(dreg, dex, "demo.Line", unx("13 0801 14"))
+    say("without `from`: {why(without)}")
+    let inner_without: Result[Line, serialization.Error] = proto.decode_ex(dreg, dex, "demo.Line", unx("0a00"))
+    say("`from` without its x: {why(inner_without)}")
+    let mut none_line = line.copy()
+    none_line.from = None
+    show("encoding without `from`", proto.encode_ex(dreg, dex, "demo.Line", none_line))
+    // style 9 is not a Style: the old reader keeps it, and writes it back
+    let odd = proto.decode_ex[Line, str](dreg, dex, "demo.Line", unx("0a020800 2009 2a03010902")).unwrap()
+    say("unknown styles: style {odd.style}, styles {odd.styles}, {odd.unknown_fields.data.len()} unknown bytes")
+    show("written back", proto.encode_ex(dreg, dex, "demo.Line", odd))
+
+    // ---- from a descriptor: the conformance suite's proto2 test message ----
+    let mut h: List[u8] = List.new()
+    for ch in fs.read("tests/conformance/test_messages_proto2.desc.hex".bytes()).unwrap() {
+        if ch > 32 { h.push(ch) }
+    }
+    let mut preg = proto.registry()
+    let mut pex = proto.extra()
+    reflect.add_well_known(inout preg, inout pex).unwrap()
+    reflect.add_file(inout preg, inout pex, encoding.unhex(h).unwrap()).unwrap()
+    let name = "protobuf_test_messages.proto2.TestAllTypesProto2"
+    let t = preg.msgs.get(String.from(name)).unwrap()
+    let mut groups = 0
+    let mut packed = 0
+    let mut unpacked = 0
+    let mut exts = 0
+    let mut presence = 0
+    for f in t.fields {
+        if f.kind == proto.GROUP { groups += 1 }
+        if f.shape == 1 && f.packed { packed += 1 }
+        if f.shape == 1 && !f.packed { unpacked += 1 }
+        if f.name[0] == 91 { exts += 1 }
+        if f.shape == 0 && f.presence { presence += 1 }
+    }
+    say("TestAllTypesProto2: {t.fields.len()} fields ({presence} singular with presence, {packed} packed, {unpacked} repeated unpacked, {groups} groups, {exts} extensions), {t.oneofs.len()} oneof with {t.oneofs[0].variants.len()} members")
+    let d = proto.decode_value_ex(preg, pex, name, List.new()).unwrap()
+    let t20 = member_text(d, "optional_int32")
+    let t21 = member_text(d, "default_int32")
+    say("absent: optional_int32 {t20}, default_int32 {t21}")
+    for (num, kind) in List[(241 as u32, proto.INT32), (242, proto.INT64), (243, proto.UINT32), (251, proto.FLOAT), (252, proto.DOUBLE), (253, proto.BOOL), (254, proto.STRING), (255, proto.BYTES)] {
+        let mut one: List[serialization.Entry] = List.new()
+        one.push(serialization.Entry("v".bytes(), proto.default_value(pex, name.bytes(), num, kind)))
+        let t22 = member_text(serialization.VMap(one), "v")
+        say("declared default of field {num}: {t22}")
+    }
+    let fe = pex.enum_of(name.bytes(), 21).unwrap()
+    say("optional_nested_enum: {utf8.lossy(fe.name)}, closed {fe.closed}, {fe.values.len()} values")
+    let req = "protobuf_test_messages.proto2.TestAllRequiredTypesProto2"
+    show("TestAllRequiredTypesProto2, empty", again(preg, pex, req, List.new()))
+    // extension_int32 (field 120) is a field named in brackets; unknown enum numbers and groups as the runner's cases have them
+    let e = proto.decode_value_ex(preg, pex, name, unx("c00707 a80109 cb0c d00c2a cc0c")).unwrap()
+    say("as JSON: {utf8.lossy(protojson.encode_value(preg, pex, name, e.copy(), protojson.options()).unwrap())}")
+    show("written back", proto.encode_value_ex(preg, pex, name, e))
+    let proto3_file = reflect.load(List[encoding.unhex(h).unwrap()])
+    say("loaded without the files it imports: {proto3_file.is_ok()}")
+}

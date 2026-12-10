@@ -19,6 +19,10 @@
 //
 // With the arguments `emit <cases>` it prints the file instead, from cases made by the oracle
 // (`oracle gen`): the first three columns as they are and Eider's re-encoding as the fourth.
+//
+// With `json <file>` (lines of `<name> x<input> x<the reference's ProtoJSON of it>`, from `oracle json`) it prints
+// each line with two more columns: Eider's ProtoJSON of the input, and the wire form Eider reads from the
+// reference's JSON (`-`: refused). `oracle jsoncheck` reads them; nothing of this is recorded.
 
 import std.bytes
 import std.env
@@ -29,6 +33,8 @@ import std.serialization
 import std.strings
 import std.utf8
 import proto
+import proto.protojson
+import proto.reflect
 import proto.tests.conformance.google_protobuf_test_messages_proto3 as t3
 
 const MSG: str = "protobuf_test_messages.proto3.TestAllTypesProto3"
@@ -62,10 +68,35 @@ fn by_type(reg: proto.Registry, wire: List[u8]) -> Result[List[u8], serializatio
     t3.encode_test_all_types_proto3(reg, m)
 }
 
+fn or_dash(r: Result[List[u8], serialization.Error]) -> String {
+    match r {
+        Ok(b) => hexx(b)
+        Err(e) => String.from("-")
+    }
+}
+
+/// The `json` mode: ProtoJSON both ways for the valid cases, through the generated registry and its descriptors.
+fn json_columns(reg: proto.Registry, path: List[u8]) uses io, fs {
+    let mut descs: List[proto.FileDesc] = List.new()
+    t3.add_descs(inout descs)
+    let ex = reflect.extra_of(descs).unwrap()
+    for line in bytes.lines(fs.read(path).unwrap()) {
+        let parts = bytes.split(line, 32)
+        if parts.len() != 3 { continue }
+        let mine = or_dash(protojson.from_wire(reg, ex, MSG, unx(parts[1].copy()), protojson.options()))
+        let theirs = if parts[2].len() > 1 { or_dash(protojson.to_wire(reg, ex, MSG, unx(parts[2].copy()), protojson.options())) } else { String.from("-") }
+        io.outln("{utf8.lossy(line)} {mine} {theirs}".bytes())
+    }
+}
+
 fn main() uses io, fs {
     let a = env.args()
-    let emit = a.len() > 2
     let reg = t3.registry()
+    if a.len() > 2 && a[1] == "json".bytes() {
+        json_columns(reg, a[2].copy())
+        return
+    }
+    let emit = a.len() > 2
     let text = if emit { fs.read(a[2].copy()).unwrap() } else { fs.read("tests/conformance/proto3.txt".bytes()).unwrap() }
     let mut groups: List[String] = List.new()
     let mut valid: Map[String, i32] = Map.new()

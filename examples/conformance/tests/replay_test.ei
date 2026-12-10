@@ -1,0 +1,182 @@
+// The official conformance runner's requests, replayed. tests/conformance/runner.txt holds every request that
+// protobuf's conformance_test_runner sent to the testee (examples/conformance/testee.ei) in a run in which it accepted
+// every response, with that response (tests/runner.sh makes the file and names the runner's version in it). Here
+// each request must get the recorded response again, byte for byte: the binary format and ProtoJSON of the suite's
+// proto3 and proto2 test messages, with the schema read from descriptors (proto/reflect).
+//
+// The proto3 requests then go a second way, through the generated record type (`TestAllTypesProto3`, a
+// `@[derive(Serialize, Deserialize)]` record; its own registry, the `Extra` from its descriptors): what the record
+// type refuses and what it writes must be what the runner accepted. Its output is compared as a message, not as
+// bytes (a `Map` has its own order): both are read back and written with their map entries sorted. A `string` with
+// U+0000 is valid protobuf that an Eider `String` cannot hold; those inputs are counted, not compared.
+
+import std.bytes
+import std.encoding
+import std.fs
+import std.io
+import std.serialization
+import std.strings
+import std.utf8
+import proto
+import proto.protojson
+import proto.reflect
+import proto.examples.conformance.handler
+import proto.tests.conformance.google_protobuf_test_messages_proto3 as t3
+
+const MSG3: str = "protobuf_test_messages.proto3.TestAllTypesProto3"
+
+/// The first field of a serialized response: its number and its bytes.
+fn first_field(resp: List[u8]) -> (u32, List[u8]) {
+    let (t, q) = proto.get_varint(resp, 0).unwrap()
+    let (n, q2) = proto.get_varint(resp, q).unwrap()
+    ((t >> (3 as u64)) as u32, resp.slice(q2, q2 + (n as usize)))
+}
+
+/// `v` with the entries of every map and record in key order.
+fn canon(v: serialization.Value) -> serialization.Value {
+    match v {
+        serialization.VList(xs) => {
+            let mut out: List[serialization.Value] = List.new()
+            for x in xs { out.push(canon(x)) }
+            serialization.VList(out)
+        }
+        serialization.VMap(es) => {
+            let mut out: List[serialization.Entry] = List.new()
+            for e in es {
+                let mut at = out.len()
+                while at > 0 && bytes.compare(out[at - 1].key, e.key) > 0 { at -= 1 }
+                out.insert(at, serialization.Entry(e.key, canon(e.value)))
+            }
+            serialization.VMap(out)
+        }
+        _ => v
+    }
+}
+
+/// A payload (wire bytes, or JSON when `json`) as canonical wire bytes, through the schema from the descriptors.
+fn normal(s: reflect.Loaded, json: bool, payload: List[u8], opt: protojson.Options) -> Result[List[u8], serialization.Error] {
+    let v = if json { protojson.decode_value(s.reg, s.extra, MSG3, payload, opt)? } else { proto.decode_value_ex(s.reg, s.extra, MSG3, payload)? }
+    proto.encode_value_ex(s.reg, s.extra, MSG3, canon(v))
+}
+
+fn bump(inout m: Map[String, i32], inout order: List[String], k: String) {
+    if !m.contains(k.copy()) { order.push(k.copy()) }
+    m.insert(k.copy(), m.get(k).unwrap_or(0) + 1)
+}
+
+fn main() uses io, fs {
+    let creg = handler.request_registry()
+    let s = handler.schema()
+    let greg = t3.registry()
+    let mut descs: List[proto.FileDesc] = List.new()
+    t3.add_descs(inout descs)
+    let gex = reflect.extra_of(descs).unwrap()
+    let text = fs.read("tests/conformance/runner.txt".bytes()).unwrap()
+    let mut counts: Map[String, i32] = Map.new()
+    let mut order: List[String] = List.new()
+    let mut total = 0
+    let mut bad = 0
+    let mut typed = 0
+    let mut typed_refused = 0
+    let mut nul = 0
+    for line in bytes.lines(text) {
+        if line.len() == 0 || line[0] == 35 { continue }
+        let parts = bytes.split(line, 32)
+        if parts.len() != 2 { continue }
+        let req = encoding.unhex(parts[0].copy()).unwrap()
+        let want = encoding.unhex(parts[1].copy()).unwrap()
+        total += 1
+        let got = handler.answer(creg, s, req.copy())
+        let r = proto.decode_value(creg, "conformance.ConformanceRequest", req).unwrap()
+        let mtype = match serialization.member(r, "message_type") {
+            Some(serialization.VStr(x)) => x
+            _ => List.new()
+        }
+        let format = match serialization.member(r, "requested_output_format") {
+            Some(serialization.VInt(x)) => x
+            _ => 0
+        }
+        let category = match serialization.member(r, "test_category") {
+            Some(serialization.VInt(x)) => x
+            _ => 0
+        }
+        let mut variant: List[u8] = List.new()
+        let mut payload: List[u8] = List.new()
+        match serialization.member(r, "payload") {
+            Some(serialization.VMap(one)) => {
+                variant = one[0].key
+                match serialization.member(one[0].value, "value") {
+                    Some(serialization.VBytes(x)) => { payload = x }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        let (kind, data) = first_field(want.copy())
+        let is3 = bytes.eq(mtype, MSG3.bytes())
+        let json_in = bytes.eq(variant, "json_payload".bytes())
+        let mut k = String.from(if is3 { "proto3" } else { "proto2" })
+        k.push_str(if json_in { ", JSON in" } else { ", binary in" })
+        k.push_str(if format == 2 { ", JSON out: " } else { ", binary out: " })
+        k.push_str(if kind == 1 { "the input must be refused" } else if kind == 6 { "the message has no such form" } else if kind == 3 || kind == 4 { "a message" } else { "skipped" })
+        bump(inout counts, inout order, k)
+        if !bytes.eq(got, want) {
+            bad += 1
+            io.outln("FAIL request {total}: the response is not the recorded one".bytes())
+            continue
+        }
+        if !is3 { continue }
+        // the same request through the generated record type
+        let mut opt = protojson.options()
+        opt.ignore_unknown = category == 3
+        let parsed: Result[t3.TestAllTypesProto3, serialization.Error] = if json_in { protojson.decode_with(greg, gex, MSG3, payload, opt) } else { proto.decode_ex(greg, gex, MSG3, payload) }
+        let rec = match parsed {
+            Ok(x) => x
+            Err(e) => {
+                if kind == 1 {
+                    typed_refused += 1
+                } else if strings.contains(utf8.lossy(serialization.error_text(e)), "with a NUL character") {
+                    nul += 1
+                } else {
+                    bad += 1
+                    io.outln("FAIL request {total}: the record type refuses it: {utf8.lossy(serialization.error_text(e))}".bytes())
+                }
+                continue
+            }
+        }
+        if kind == 1 {
+            bad += 1
+            io.outln("FAIL request {total}: the record type accepts what must be refused".bytes())
+            continue
+        }
+        let written = if format == 2 { protojson.encode_with(greg, gex, MSG3, rec, opt) } else { proto.encode_ex(greg, gex, MSG3, rec) }
+        match written {
+            Ok(b) => {
+                if kind == 6 {
+                    bad += 1
+                    io.outln("FAIL request {total}: the record type writes what has no such form".bytes())
+                    continue
+                }
+                let a = normal(s, format == 2, b, opt)
+                let w = normal(s, format == 2, data, opt)
+                if a.is_ok() && w.is_ok() && bytes.eq(a.unwrap(), w.unwrap()) {
+                    typed += 1
+                } else {
+                    bad += 1
+                    io.outln("FAIL request {total}: the record type writes another message".bytes())
+                }
+            }
+            Err(e) => {
+                if kind == 6 {
+                    typed_refused += 1
+                } else {
+                    bad += 1
+                    io.outln("FAIL request {total}: the record type does not write it: {utf8.lossy(serialization.error_text(e))}".bytes())
+                }
+            }
+        }
+    }
+    for k in order { io.outln("{k}: {counts.get(k.copy()).unwrap_or(0)}".bytes()) }
+    io.outln("through the record type (proto3): {typed} messages equal, {typed_refused} refused as the runner expects, {nul} it cannot hold (a string with U+0000)".bytes())
+    io.outln("conformance runner replay: {total} requests, {bad} wrong".bytes())
+}

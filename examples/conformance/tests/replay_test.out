@@ -1,0 +1,15 @@
+proto3, binary in, binary out: the input must be refused: 176
+proto3, binary in, binary out: a message: 508
+proto3, binary in, JSON out: a message: 304
+proto3, JSON in, binary out: a message: 155
+proto3, JSON in, JSON out: a message: 164
+proto3, JSON in, JSON out: the input must be refused: 97
+proto3, binary in, JSON out: the message has no such form: 9
+proto2, binary in, binary out: the input must be refused: 176
+proto2, binary in, binary out: a message: 508
+proto2, binary in, JSON out: a message: 304
+proto2, JSON in, binary out: a message: 95
+proto2, JSON in, JSON out: a message: 92
+proto2, JSON in, JSON out: the input must be refused: 87
+through the record type (proto3): 1129 messages equal, 282 refused as the runner expects, 2 it cannot hold (a string with U+0000)
+conformance runner replay: 2675 requests, 0 wrong

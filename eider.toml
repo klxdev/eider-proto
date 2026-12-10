@@ -1,5 +1,5 @@
 [package]
 name = "proto"
-version = "0.10.1"
+version = "0.10.2"
 eider = "0.10"
-description = "Protocol Buffers (proto3): the wire format as a std/serialization format, a schema derived from Eider types, a .proto parser, and a generator that writes Eider types"
+description = "Protocol Buffers (proto3, and the wire rules of proto2): the wire format as a std/serialization format, ProtoJSON, a schema derived from Eider types or read from descriptors, a .proto parser, and a generator that writes Eider types"

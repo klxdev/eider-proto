@@ -27,6 +27,11 @@
 //! message passes through a program that knows only part of it unchanged. Merging follows the spec: a later scalar
 //! replaces an earlier one, repeated fields append, two encodings of a message field are merged.
 //!
+//! proto2: a group is a field kind (`GROUP`, `group_field`), and the rules that need more than the registry holds
+//! (`required`, closed enums, declared defaults) come from an `Extra` given to `encode_ex` and `decode_ex` (the
+//! sections "what a schema says beyond the registry" and "with an Extra" below). The same `Extra` gives
+//! `proto/protojson` its enum names and JSON names; `proto/reflect` builds one from descriptors.
+//!
 //! Limits (`Limits`): message nesting (default 64), the input size, and the number of elements of one repeated or
 //! map field. Malformed input (a truncated or overlong varint, a length past the end, a group that does not close,
 //! invalid UTF-8 in a `string`, field number 0) is an `Err` that says where.
@@ -64,6 +69,9 @@ pub const SFIXED32: i32 = 15
 pub const SFIXED64: i32 = 16
 pub const SINT32: i32 = 17
 pub const SINT64: i32 = 18
+/// A proto2 group: a message between a start-group and an end-group tag (`msg` is its type). Its value is a
+/// message's; it is never packed and never a map's value.
+pub const GROUP: i32 = 10
 
 // ---- varints, zigzag, fixed ----
 
@@ -265,6 +273,25 @@ impl Message {
         m
     }
 
+    /// A singular group field (proto2) of type `msg`: present or absent, like a message field.
+    fn group_field(self, num: u32, name: str, msg: str) -> Message {
+        let mut m = self.copy()
+        let mut f = field_of(num, name, GROUP, 0)
+        f.msg = msg.bytes()
+        f.presence = true
+        m.fields.push(f)
+        m
+    }
+
+    /// A repeated group field (proto2) of type `msg`.
+    fn repeated_group(self, num: u32, name: str, msg: str) -> Message {
+        let mut m = self.copy()
+        let mut f = field_of(num, name, GROUP, 1)
+        f.msg = msg.bytes()
+        m.fields.push(f)
+        m
+    }
+
     /// A oneof named `name` (the record field) with its members.
     fn oneof(self, name: str, variants: List[Field]) -> Message {
         let mut m = self.copy()
@@ -293,12 +320,13 @@ impl Registry {
     }
 }
 
-fn is_packable(kind: i32) -> bool { kind != STRING && kind != BYTES && kind != MESSAGE }
+fn is_packable(kind: i32) -> bool { kind != STRING && kind != BYTES && kind != MESSAGE && kind != GROUP }
 
 fn wire_type_of(kind: i32) -> u32 {
     if kind == DOUBLE || kind == FIXED64 || kind == SFIXED64 { return WT_I64 }
     if kind == FLOAT || kind == FIXED32 || kind == SFIXED32 { return WT_I32 }
     if kind == STRING || kind == BYTES || kind == MESSAGE { return WT_LEN }
+    if kind == GROUP { return WT_SGROUP }
     WT_VARINT
 }
 
@@ -309,9 +337,193 @@ pub fn limits() -> Limits { Limits(64, 67108864, 1000000) }
 
 fn err(why: str) -> serialization.Error { serialization.error(why) }
 
+// ---- what a schema says beyond the registry ----
+//
+// `Field` and `Message` keep the shape they have had since 0.7, so what proto2 and ProtoJSON need to know of a
+// schema is next to the registry, in an `Extra`: the enums (the names of their values, and whether they are closed)
+// and, for a field, its enum type, its JSON name when it is not the lowerCamelCase of its name, whether it is
+// `required`, and its declared default. An empty `Extra` (`extra()`) says nothing, and everything behaves as proto3
+// with open enums. `encode_ex`, `decode_ex` and `proto/protojson` take one; `proto/reflect` builds one from
+// descriptors (those of generated modules, `add_descs`), `add_extra[T]` from the attributes of a derived record.
+
+/// One value of an enum.
+pub type EnumValue = { name: List[u8], num: i32 }
+
+/// An enum type: its full name, its values in declaration order (aliases included), and whether it is closed (a
+/// proto2 enum: a number that is not one of its values is not a value of the field, and a decoder keeps it with the
+/// unknown fields).
+pub type EnumType = { name: List[u8], values: List[EnumValue], closed: bool }
+
+/// An enum being described: `proto.enum_type("demo.Color", false).value("RED", 0).value("GREEN", 1)`.
+pub fn enum_type(name: str, closed: bool) -> EnumType { EnumType(name.bytes(), List.new(), closed) }
+
+impl EnumType {
+    fn value(self, name: str, num: i32) -> EnumType {
+        let mut e = self.copy()
+        e.values.push(EnumValue(name.bytes(), num))
+        e
+    }
+
+    /// The name of the first value with number `num`.
+    fn name_of(self, num: i32) -> Option[List[u8]] {
+        for v in self.values {
+            if v.num == num { return Some(v.name) }
+        }
+        None
+    }
+
+    fn number_of(self, name: List[u8]) -> Option[i32] {
+        for v in self.values {
+            if bytes.eq(v.name, name) { return Some(v.num) }
+        }
+        None
+    }
+
+    fn has(self, num: i32) -> bool {
+        for v in self.values {
+            if v.num == num { return true }
+        }
+        false
+    }
+}
+
+/// What is known of one field beyond its `Field`: the full name of its enum type (of the value's, for a map; empty
+/// when it is not known), its JSON name (empty: the lowerCamelCase of its name), its name in the `.proto` file
+/// (empty: the registry's name for it), `required`, and its declared default (`VNull`: none).
+pub type FieldExtra = { enum_type: List[u8], json_name: List[u8], proto_name: List[u8], required: bool, default_value: serialization.Value }
+
+/// Enums by full name and field extras by message and field number (`key_of`).
+pub type Extra = { enums: Map[List[u8], EnumType], fields: Map[List[u8], FieldExtra] }
+
+pub fn extra() -> Extra { Extra(Map.new(), Map.new()) }
+
+/// The key of a field in `Extra.fields`: `<message>#<number>`.
+pub fn key_of(msg: List[u8], num: u32) -> List[u8] {
+    let mut k = msg.copy()
+    k.push(35)
+    k.extend(bytes.from_u64(num as u64))
+    k
+}
+
+/// The JSON name protoc gives a field called `name`: its lowerCamelCase (every `_` goes, and the letter after one
+/// is a capital): `foo_bar_baz` is `fooBarBaz`.
+pub fn json_name(name: List[u8]) -> List[u8] {
+    let mut out: List[u8] = List.new()
+    let mut up = false
+    for c in name {
+        if c == 95 {
+            up = true
+        } else if up && c >= 97 && c <= 122 {
+            out.push(c - 32)
+            up = false
+        } else {
+            out.push(c)
+            up = false
+        }
+    }
+    out
+}
+
+fn no_field_extra() -> FieldExtra { FieldExtra(List.new(), List.new(), List.new(), false, serialization.VNull) }
+
+impl Extra {
+    /// Adds an enum (replacing one of the same name).
+    fn add_enum(inout self, e: EnumType) { self.enums.insert(e.name.copy(), e) }
+
+    fn find_enum(self, name: List[u8]) -> Option[EnumType] { self.enums.get(name) }
+
+    /// What is known of field `num` of message `msg` (nothing: an empty `FieldExtra`).
+    fn field(self, msg: List[u8], num: u32) -> FieldExtra {
+        if self.fields.len() == 0 { return no_field_extra() }
+        match self.fields.get(key_of(msg, num)) {
+            Some(x) => x
+            None => no_field_extra()
+        }
+    }
+
+    /// The enum type of field `num` of `msg`, when both are known.
+    fn enum_of(self, msg: List[u8], num: u32) -> Option[EnumType] {
+        let fx = self.field(msg, num)
+        if fx.enum_type.len() == 0 { return None }
+        self.enums.get(fx.enum_type)
+    }
+
+    /// Field `num` of message `msg` (a field, a map's value or a oneof's member) is of enum type `enum_name`.
+    fn set_enum(inout self, msg: str, num: u32, enum_name: str) {
+        let mut fx = self.field(msg.bytes(), num)
+        fx.enum_type = enum_name.bytes()
+        self.fields.insert(key_of(msg.bytes(), num), fx)
+    }
+
+    /// The JSON name of field `num` of `msg` (`json_name` in a `.proto` file).
+    fn set_json_name(inout self, msg: str, num: u32, json_name: str) {
+        let mut fx = self.field(msg.bytes(), num)
+        fx.json_name = json_name.bytes()
+        self.fields.insert(key_of(msg.bytes(), num), fx)
+    }
+
+    /// Field `num` of `msg` is `required` (proto2): a message without it is not decoded and not encoded.
+    fn require(inout self, msg: str, num: u32) {
+        let mut fx = self.field(msg.bytes(), num)
+        fx.required = true
+        self.fields.insert(key_of(msg.bytes(), num), fx)
+    }
+
+    /// The declared default of field `num` of `msg` (proto2's `[default = ...]`): a `VInt`, `VUint`, `VFloat`, `VBool`,
+    /// `VStr` or `VBytes` as the field's kind reads.
+    fn set_default(inout self, msg: str, num: u32, v: serialization.Value) {
+        let mut fx = self.field(msg.bytes(), num)
+        fx.default_value = v
+        self.fields.insert(key_of(msg.bytes(), num), fx)
+    }
+
+    /// Sets everything known of a field at once.
+    fn set_field(inout self, msg: List[u8], num: u32, fx: FieldExtra) { self.fields.insert(key_of(msg, num), fx) }
+}
+
+/// What a reader finds in field `num` of `msg` when the message does not have it: the declared default
+/// (`Extra.set_default`), else the zero of `kind`. An absent field with presence decodes as `VNull` (`None`); this is
+/// the value a proto2 accessor would give for it.
+pub fn default_value(ex: Extra, msg: List[u8], num: u32, kind: i32) -> serialization.Value {
+    let fx = ex.field(msg, num)
+    match fx.default_value {
+        serialization.VNull => default_of(kind)
+        _ => fx.default_value
+    }
+}
+
+fn same_scalar(a: serialization.Value, b: serialization.Value) -> bool {
+    match a {
+        serialization.VBool(x) => { match b { serialization.VBool(y) => x == y, _ => false } }
+        serialization.VInt(x) => { match as_i64(b) { Some(y) => x == y, None => false } }
+        serialization.VUint(x) => { match as_u64(b) { Some(y) => x == y, None => false } }
+        serialization.VFloat(x) => { match b { serialization.VFloat(y) => x.to_bits() == y.to_bits(), _ => false } }
+        serialization.VStr(x) => { match b { serialization.VStr(y) => bytes.eq(x, y), _ => false } }
+        serialization.VBytes(x) => { match b { serialization.VBytes(y) => bytes.eq(x, y), _ => false } }
+        _ => false
+    }
+}
+
+/// Whether `v` is a number of the closed enum `e` (None: no closed enum, everything is).
+fn enum_takes(e: Option[EnumType], v: serialization.Value) -> bool {
+    match e {
+        Some(t) => {
+            if !t.closed { return true }
+            match v {
+                serialization.VInt(n) => n >= -2147483648 && n <= 2147483647 && t.has(n as i32)
+                _ => true
+            }
+        }
+        None => true
+    }
+}
+
 fn err_at(path: List[u8], why: String) -> serialization.Error { serialization.error_at(path, why.bytes()) }
 
 fn name_str(b: List[u8]) -> String { utf8.lossy(b.copy()) }
+
+/// `b` as text for a message (bytes that are not UTF-8 become U+FFFD).
+pub fn text_of(b: List[u8]) -> String { utf8.lossy(b) }
 
 // ---- encoding: a serialization.Value and a schema to bytes ----
 
@@ -449,7 +661,7 @@ fn put_tagged(inout out: List[u8], num: u32, kind: i32, v: serialization.Value, 
     put_scalar(inout out, kind, v, path)
 }
 
-fn put_message_field(reg: Registry, inout out: List[u8], num: u32, msg: List[u8], v: serialization.Value, depth: usize, lim: Limits, path: List[u8]) -> Result[(), serialization.Error] {
+fn put_message_field(reg: Registry, ex: Extra, inout out: List[u8], num: u32, kind: i32, msg: List[u8], v: serialization.Value, depth: usize, lim: Limits, path: List[u8]) -> Result[(), serialization.Error] {
     let m = match reg.find(msg) {
         Some(x) => x
         None => {
@@ -462,8 +674,14 @@ fn put_message_field(reg: Registry, inout out: List[u8], num: u32, msg: List[u8]
         serialization.VMap(x) => x
         _ => { return Err(bad_value(path, MESSAGE, "a message")) }
     }
+    if kind == GROUP {
+        put_tag(inout out, num, WT_SGROUP)
+        enc_message(reg, ex, m, es, inout out, depth + 1, lim, path)?
+        put_tag(inout out, num, WT_EGROUP)
+        return Ok(())
+    }
     let mut tmp: List[u8] = List.new()
-    enc_message(reg, m, es, inout tmp, depth + 1, lim, path)?
+    enc_message(reg, ex, m, es, inout tmp, depth + 1, lim, path)?
     put_tag(inout out, num, WT_LEN)
     put_varint(inout out, tmp.len() as u64)
     out.extend(tmp)
@@ -495,14 +713,16 @@ fn map_key_value(kind: i32, text: List[u8], path: List[u8]) -> Result[serializat
     }
 }
 
-fn enc_message(reg: Registry, m: Message, es: List[serialization.Entry], inout out: List[u8], depth: usize, lim: Limits, path: List[u8]) -> Result[(), serialization.Error] {
+fn enc_message(reg: Registry, ex: Extra, m: Message, es: List[serialization.Entry], inout out: List[u8], depth: usize, lim: Limits, path: List[u8]) -> Result[(), serialization.Error] {
     if depth > lim.max_depth { return Err(err_at(path, String.from("messages are nested too deeply"))) }
+    let has_ex = ex.fields.len() > 0
     for f in m.fields {
         let fpath = serialization.path_field(path, f.name)
         let v = match find_entry(es, f.name) {
             Some(x) => x
             None => serialization.VNull
         }
+        let fx = if has_ex { ex.field(m.name, f.num) } else { no_field_extra() }
         if f.shape == 2 {
             // a map: entries { key = 1, value = 2 }
             let items = match v {
@@ -515,7 +735,7 @@ fn enc_message(reg: Registry, m: Message, es: List[serialization.Entry], inout o
                 let mut ent: List[u8] = List.new()
                 put_tagged(inout ent, 1, f.key_kind, map_key_value(f.key_kind, e.key, epath)?, epath)?
                 if f.val_kind == MESSAGE {
-                    put_message_field(reg, inout ent, 2, f.msg, e.value, depth, lim, epath)?
+                    put_message_field(reg, ex, inout ent, 2, MESSAGE, f.msg, e.value, depth, lim, epath)?
                 } else {
                     put_tagged(inout ent, 2, f.val_kind, e.value, epath)?
                 }
@@ -544,8 +764,8 @@ fn enc_message(reg: Registry, m: Message, es: List[serialization.Entry], inout o
                 let mut i: usize = 0
                 for x in items {
                     let ipath = serialization.path_index(fpath, i)
-                    if f.kind == MESSAGE {
-                        put_message_field(reg, inout out, f.num, f.msg, x, depth, lim, ipath)?
+                    if f.kind == MESSAGE || f.kind == GROUP {
+                        put_message_field(reg, ex, inout out, f.num, f.kind, f.msg, x, depth, lim, ipath)?
                     } else {
                         put_tagged(inout out, f.num, f.kind, x, ipath)?
                     }
@@ -553,18 +773,31 @@ fn enc_message(reg: Registry, m: Message, es: List[serialization.Entry], inout o
                 }
             }
         } else {
-            if f.kind == MESSAGE {
+            if fx.required {
+                match v {
+                    serialization.VNull => { return Err(err_at(fpath, String.from("a required field is missing"))) }
+                    _ => {}
+                }
+            }
+            if f.kind == MESSAGE || f.kind == GROUP {
                 match v {
                     serialization.VNull => {}
-                    _ => { put_message_field(reg, inout out, f.num, f.msg, v, depth, lim, fpath)? }
+                    _ => { put_message_field(reg, ex, inout out, f.num, f.kind, f.msg, v, depth, lim, fpath)? }
                 }
             } else if f.presence {
                 match v {
                     serialization.VNull => {}
                     _ => { put_tagged(inout out, f.num, f.kind, v, fpath)? }
                 }
-            } else if !is_default(f.kind, v) {
+            } else if fx.required {
                 put_tagged(inout out, f.num, f.kind, v, fpath)?
+            } else {
+                // without presence a field is not written when it is what a reader fills in: the zero, or its declared default
+                let skip = match fx.default_value {
+                    serialization.VNull => is_default(f.kind, v)
+                    _ => same_scalar(v, fx.default_value)
+                }
+                if !skip { put_tagged(inout out, f.num, f.kind, v, fpath)? }
             }
         }
     }
@@ -585,8 +818,8 @@ fn enc_message(reg: Registry, m: Message, es: List[serialization.Entry], inout o
                         if bytes.eq(f.name, vname) {
                             found = true
                             let vpath = serialization.path_field(opath, vname)
-                            if f.kind == MESSAGE {
-                                put_message_field(reg, inout out, f.num, f.msg, payload, depth, lim, vpath)?
+                            if f.kind == MESSAGE || f.kind == GROUP {
+                                put_message_field(reg, ex, inout out, f.num, f.kind, f.msg, payload, depth, lim, vpath)?
                             } else {
                                 put_tagged(inout out, f.num, f.kind, payload, vpath)?
                             }
@@ -644,6 +877,12 @@ fn extent(b: List[u8], q: usize, wt: u32, end: usize) -> Result[(usize, usize, u
 
 /// The position after the group that starts at `pos` (just after its start-group tag), tracking nesting.
 fn skip_group(b: List[u8], pos: usize, end: usize, num: u32, depth: usize) -> Result[usize, String] {
+    let (inner, next) = group_extent(b, pos, end, num, depth)?
+    Ok(next)
+}
+
+/// Where the group that starts at `pos` ends: the position of its end-group tag and the position after it.
+fn group_extent(b: List[u8], pos: usize, end: usize, num: u32, depth: usize) -> Result[(usize, usize), String] {
     if depth > 100 { return Err(String.from("groups are nested too deeply")) }
     let mut p = pos.copy()
     while p < end {
@@ -653,10 +892,11 @@ fn skip_group(b: List[u8], pos: usize, end: usize, num: u32, depth: usize) -> Re
         let n = (t >> (3 as u64)) as u32
         if wt == WT_EGROUP {
             if n != num { return Err(String.from("an end-group tag that does not match")) }
-            return Ok(q)
+            return Ok((p, q))
         }
         if wt == WT_SGROUP {
-            p = skip_group(b, q, end, n, depth + 1)?
+            let (inner, next) = group_extent(b, q, end, n, depth + 1)?
+            p = next
         } else {
             let (ps, pe, nx) = extent(b, q, wt, end)?
             p = nx
@@ -721,9 +961,27 @@ fn key_text(kind: i32, v: serialization.Value) -> List[u8] {
     }
 }
 
-fn dec_message(reg: Registry, m: Message, b: List[u8], start: usize, end: usize, depth: usize, lim: Limits, path: List[u8]) -> Result[serialization.Value, serialization.Error] {
+fn dec_message(reg: Registry, ex: Extra, m: Message, b: List[u8], start: usize, end: usize, depth: usize, lim: Limits, path: List[u8]) -> Result[serialization.Value, serialization.Error] {
     if depth > lim.max_depth { return Err(err_at(path, String.from("messages are nested too deeply"))) }
     let nf = m.fields.len()
+    // what the Extra knows of each field (nothing, without one), and the closed enum of an enum field
+    let has_ex = ex.fields.len() > 0
+    let mut fxs: List[FieldExtra] = List.new()
+    let mut closed: List[Option[EnumType]] = List.new()
+    if has_ex {
+        for f in m.fields {
+            let fx = ex.field(m.name, f.num)
+            let mut ce: Option[EnumType] = None
+            if fx.enum_type.len() > 0 && (f.kind == ENUM || (f.shape == 2 && f.val_kind == ENUM)) {
+                match ex.find_enum(fx.enum_type) {
+                    Some(t) => { if t.closed { ce = Some(t) } }
+                    None => {}
+                }
+            }
+            fxs.push(fx)
+            closed.push(ce)
+        }
+    }
     let mut vals: List[serialization.Value] = List.new()
     let mut seen: List[bool] = List.new()
     let mut lists: List[List[serialization.Value]] = List.new()
@@ -759,11 +1017,45 @@ fn dec_message(reg: Registry, m: Message, b: List[u8], start: usize, end: usize,
         let wt = (t & 7) as u32
         if num == 0 || num > 536870911 { return Err(err_at(path, String.from("a field number out of range"))) }
         if wt == WT_SGROUP {
-            let nx = match skip_group(b, q, end, num as u32, 0) {
+            let r7_ = match group_extent(b, q, end, num as u32, 0) {
                 Ok(x) => x
                 Err(e) => { return Err(err_at(path, e)) }
             }
-            unknown.extend(b.slice(tag_start, nx))
+            let (gend, nx) = r7_
+            // a field that is a group (proto2) takes it; any other group is unknown
+            let mut gtaken = false
+            for i in 0..nf {
+                if (m.fields[i].num as u64) == num && m.fields[i].kind == GROUP {
+                    let f = m.fields[i].copy()
+                    let fpath = serialization.path_field(path, f.name)
+                    if f.shape == 1 {
+                        let sub = match reg.find(f.msg) {
+                            Some(x) => x
+                            None => { return Err(err_at(fpath, String.from("a field of an unknown message type"))) }
+                        }
+                        let v = dec_message(reg, ex, sub, b, q, gend, depth + 1, lim, serialization.path_index(fpath, lists[i].len()))?
+                        lists[i].push(v)
+                        if lists[i].len() > lim.max_elements { return Err(err_at(fpath, String.from("too many elements"))) }
+                    } else {
+                        raws[i].extend(b.slice(q, gend))
+                    }
+                    seen[i] = true
+                    gtaken = true
+                }
+            }
+            if !gtaken {
+                for k in 0..m.oneofs.len() {
+                    for j in 0..m.oneofs[k].variants.len() {
+                        if (m.oneofs[k].variants[j].num as u64) == num && m.oneofs[k].variants[j].kind == GROUP {
+                            if o_var[k] != (j as i64) { o_raw[k] = List.new() }
+                            o_raw[k].extend(b.slice(q, gend))
+                            o_var[k] = j as i64
+                            gtaken = true
+                        }
+                    }
+                }
+            }
+            if !gtaken { unknown.extend(b.slice(tag_start, nx)) }
             p = nx
             continue
         }
@@ -842,24 +1134,27 @@ fn dec_message(reg: Registry, m: Message, b: List[u8], start: usize, end: usize,
                             Some(x) => x
                             None => { return Err(err_at(fpath, String.from("a map value of an unknown message type"))) }
                         }
-                        vv = dec_message(reg, sub, vraw, 0, vraw.len(), depth + 1, lim, serialization.path_field(fpath, ktext))?
+                        vv = dec_message(reg, ex, sub, vraw, 0, vraw.len(), depth + 1, lim, serialization.path_field(fpath, ktext))?
                     }
-                    // a later entry with the same key replaces the earlier one
-                    let mut es: List[serialization.Entry] = List.new()
-                    let mut replaced = false
-                    for e in maps[idx] {
-                        if bytes.eq(e.key, ktext) {
-                            es.push(serialization.Entry(ktext.copy(), vv))
-                            replaced = true
-                        } else {
-                            es.push(e)
+                    // an entry whose value is not a number of its closed enum is unknown as a whole
+                    if !has_ex || enum_takes(closed[idx], vv) {
+                        // a later entry with the same key replaces the earlier one
+                        let mut es: List[serialization.Entry] = List.new()
+                        let mut replaced = false
+                        for e in maps[idx] {
+                            if bytes.eq(e.key, ktext) {
+                                es.push(serialization.Entry(ktext.copy(), vv))
+                                replaced = true
+                            } else {
+                                es.push(e)
+                            }
                         }
+                        if !replaced { es.push(serialization.Entry(ktext, vv)) }
+                        if es.len() > lim.max_elements { return Err(err_at(fpath, String.from("too many map entries"))) }
+                        maps[idx] = es
+                        seen[idx] = true
+                        taken = true
                     }
-                    if !replaced { es.push(serialization.Entry(ktext, vv)) }
-                    if es.len() > lim.max_elements { return Err(err_at(fpath, String.from("too many map entries"))) }
-                    maps[idx] = es
-                    seen[idx] = true
-                    taken = true
                 }
             } else if f.shape == 1 {
                 if f.kind == MESSAGE {
@@ -868,7 +1163,7 @@ fn dec_message(reg: Registry, m: Message, b: List[u8], start: usize, end: usize,
                             Some(x) => x
                             None => { return Err(err_at(fpath, String.from("a field of an unknown message type"))) }
                         }
-                        let v = dec_message(reg, sub, b, ps, pe, depth + 1, lim, serialization.path_index(fpath, lists[idx].len()))?
+                        let v = dec_message(reg, ex, sub, b, ps, pe, depth + 1, lim, serialization.path_index(fpath, lists[idx].len()))?
                         lists[idx].push(v)
                         taken = true
                     }
@@ -891,7 +1186,15 @@ fn dec_message(reg: Registry, m: Message, b: List[u8], start: usize, end: usize,
                         }
                         let (ips, ipe, inx) = r6_
                         match dec_scalar(f.kind, nwt, b, ips, ipe, fpath)? {
-                            Some(x) => { lists[idx].push(x) }
+                            Some(x) => {
+                                if !has_ex || enum_takes(closed[idx], x) {
+                                    lists[idx].push(x)
+                                } else {
+                                    // not a number of the closed enum: kept as an unknown field of its own
+                                    put_tag(inout unknown, f.num, WT_VARINT)
+                                    unknown.extend(b.slice(ips, ipe))
+                                }
+                            }
                             None => {}
                         }
                         ip = inx
@@ -900,8 +1203,10 @@ fn dec_message(reg: Registry, m: Message, b: List[u8], start: usize, end: usize,
                 } else {
                     match dec_scalar(f.kind, wt, b, ps, pe, fpath)? {
                         Some(x) => {
-                            lists[idx].push(x)
-                            taken = true
+                            if !has_ex || enum_takes(closed[idx], x) {
+                                lists[idx].push(x)
+                                taken = true
+                            }
                         }
                         None => {}
                     }
@@ -918,9 +1223,11 @@ fn dec_message(reg: Registry, m: Message, b: List[u8], start: usize, end: usize,
             } else {
                 match dec_scalar(f.kind, wt, b, ps, pe, fpath)? {
                     Some(x) => {
-                        vals[idx] = x
-                        seen[idx] = true
-                        taken = true
+                        if !has_ex || enum_takes(closed[idx], x) {
+                            vals[idx] = x
+                            seen[idx] = true
+                            taken = true
+                        }
                     }
                     None => {}
                 }
@@ -940,9 +1247,12 @@ fn dec_message(reg: Registry, m: Message, b: List[u8], start: usize, end: usize,
             } else {
                 match dec_scalar(f.kind, wt, b, ps, pe, fpath)? {
                     Some(x) => {
-                        o_var[k] = oj
-                        o_val[k] = x
-                        taken = true
+                        let ce = if has_ex && f.kind == ENUM { ex.enum_of(m.name, f.num) } else { None }
+                        if enum_takes(ce, x) {
+                            o_var[k] = oj
+                            o_val[k] = x
+                            taken = true
+                        }
                     }
                     None => {}
                 }
@@ -960,21 +1270,29 @@ fn dec_message(reg: Registry, m: Message, b: List[u8], start: usize, end: usize,
             es.push(serialization.Entry(f.name.copy(), serialization.VMap(maps[i].copy())))
         } else if f.shape == 1 {
             es.push(serialization.Entry(f.name.copy(), serialization.VList(lists[i].copy())))
-        } else if f.kind == MESSAGE {
+        } else if f.kind == MESSAGE || f.kind == GROUP {
             if seen[i] {
                 let sub = match reg.find(f.msg) {
                     Some(x) => x
                     None => { return Err(err_at(fpath, String.from("a field of an unknown message type"))) }
                 }
                 let r = raws[i].copy()
-                es.push(serialization.Entry(f.name.copy(), dec_message(reg, sub, r, 0, r.len(), depth + 1, lim, fpath)?))
+                es.push(serialization.Entry(f.name.copy(), dec_message(reg, ex, sub, r, 0, r.len(), depth + 1, lim, fpath)?))
             } else {
+                if has_ex && fxs[i].required { return Err(err_at(fpath, String.from("a required field is missing"))) }
                 es.push(serialization.Entry(f.name.copy(), serialization.VNull))
             }
         } else if seen[i] {
             es.push(serialization.Entry(f.name.copy(), vals[i].copy()))
+        } else if has_ex && fxs[i].required {
+            return Err(err_at(fpath, String.from("a required field is missing")))
         } else if f.presence {
             es.push(serialization.Entry(f.name.copy(), serialization.VNull))
+        } else if has_ex {
+            es.push(serialization.Entry(f.name.copy(), match fxs[i].default_value {
+                serialization.VNull => default_of(f.kind)
+                _ => fxs[i].default_value
+            }))
         } else {
             es.push(serialization.Entry(f.name.copy(), default_of(f.kind)))
         }
@@ -986,13 +1304,13 @@ fn dec_message(reg: Registry, m: Message, b: List[u8], start: usize, end: usize,
         } else {
             let f = o.variants[o_var[k] as usize].copy()
             let mut payload = o_val[k].copy()
-            if f.kind == MESSAGE {
+            if f.kind == MESSAGE || f.kind == GROUP {
                 let sub = match reg.find(f.msg) {
                     Some(x) => x
                     None => { return Err(err_at(path, String.from("a oneof member of an unknown message type"))) }
                 }
                 let r = o_raw[k].copy()
-                payload = dec_message(reg, sub, r, 0, r.len(), depth + 1, lim, serialization.path_field(serialization.path_field(path, o.name), f.name))?
+                payload = dec_message(reg, ex, sub, r, 0, r.len(), depth + 1, lim, serialization.path_field(serialization.path_field(path, o.name), f.name))?
             }
             let mut inner: List[serialization.Entry] = List.new()
             inner.push(serialization.Entry("value".bytes(), payload))
@@ -1032,7 +1350,7 @@ pub fn encode_with[T: serialization.Serialize, N: strings.Text](reg: Registry, m
         _ => { return Err(serialization.error("a message is a record")) }
     }
     let mut out: List[u8] = List.new()
-    enc_message(reg, m, es, inout out, 0, lim, List.new())?
+    enc_message(reg, extra(), m, es, inout out, 0, lim, List.new())?
     if out.len() > lim.max_bytes { return Err(serialization.error("the message is larger than the limit")) }
     Ok(out)
 }
@@ -1045,14 +1363,14 @@ pub fn decode[T: serialization.Deserialize, N: strings.Text](reg: Registry, msg:
 pub fn decode_with[T: serialization.Deserialize, N: strings.Text](reg: Registry, msg: N, b: List[u8], lim: Limits) -> Result[T, serialization.Error] {
     if b.len() > lim.max_bytes { return Err(serialization.error("the input is larger than the limit")) }
     let m = message_named(reg, msg)?
-    let v = dec_message(reg, m, b, 0, b.len(), 0, lim, List.new())?
+    let v = dec_message(reg, extra(), m, b, 0, b.len(), 0, lim, List.new())?
     serialization.from_value(v)
 }
 
 /// The message `msg` in `b` as a `serialization.Value` (names and values, no Eider type).
 pub fn decode_value[N: strings.Text](reg: Registry, msg: N, b: List[u8]) -> Result[serialization.Value, serialization.Error] {
     let m = message_named(reg, msg)?
-    dec_message(reg, m, b, 0, b.len(), 0, limits(), List.new())
+    dec_message(reg, extra(), m, b, 0, b.len(), 0, limits(), List.new())
 }
 
 /// A `serialization.Value` (a record: what `serialization.to_value` gives for a message) as the wire form of `msg`.
@@ -1063,7 +1381,48 @@ pub fn encode_value[N: strings.Text](reg: Registry, msg: N, v: serialization.Val
         _ => { return Err(serialization.error("a message is a record")) }
     }
     let mut out: List[u8] = List.new()
-    enc_message(reg, m, es, inout out, 0, limits(), List.new())?
+    enc_message(reg, extra(), m, es, inout out, 0, limits(), List.new())?
+    Ok(out)
+}
+
+// ---- with an Extra: proto2 ----
+//
+// What a proto2 schema adds to the wire rules, for the fields an `Extra` describes: a `required` field must be in
+// the message (decoding one without it is an `Err`, and so is encoding one: a required scalar is always written, zero
+// or not); a field of a closed enum takes only that enum's numbers, and any other number stays in `unknown_fields`
+// (for a repeated field each such element, for a map the whole entry), so it is written back; a field with a
+// declared default and no presence reads as that default when it is absent, and is not written when it has that
+// value. Groups (`GROUP`) are in the registry and need no `Extra`.
+
+/// As `encode`, with what `ex` says of the schema.
+pub fn encode_ex[T: serialization.Serialize, N: strings.Text](reg: Registry, ex: Extra, msg: N, x: T) -> Result[List[u8], serialization.Error] {
+    encode_value_ex(reg, ex, msg, serialization.to_value(x)?)
+}
+
+/// As `decode`, with what `ex` says of the schema.
+pub fn decode_ex[T: serialization.Deserialize, N: strings.Text](reg: Registry, ex: Extra, msg: N, b: List[u8]) -> Result[T, serialization.Error] {
+    serialization.from_value(decode_value_ex(reg, ex, msg, b)?)
+}
+
+/// As `decode_value`, with what `ex` says of the schema.
+pub fn decode_value_ex[N: strings.Text](reg: Registry, ex: Extra, msg: N, b: List[u8]) -> Result[serialization.Value, serialization.Error] {
+    let lim = limits()
+    if b.len() > lim.max_bytes { return Err(serialization.error("the input is larger than the limit")) }
+    let m = message_named(reg, msg)?
+    dec_message(reg, ex, m, b, 0, b.len(), 0, lim, List.new())
+}
+
+/// As `encode_value`, with what `ex` says of the schema.
+pub fn encode_value_ex[N: strings.Text](reg: Registry, ex: Extra, msg: N, v: serialization.Value) -> Result[List[u8], serialization.Error] {
+    let m = message_named(reg, msg)?
+    let es = match v {
+        serialization.VMap(e) => e
+        _ => { return Err(serialization.error("a message is a record")) }
+    }
+    let lim = limits()
+    let mut out: List[u8] = List.new()
+    enc_message(reg, ex, m, es, inout out, 0, lim, List.new())?
+    if out.len() > lim.max_bytes { return Err(serialization.error("the message is larger than the limit")) }
     Ok(out)
 }
 
@@ -1095,6 +1454,9 @@ pub fn encode_value[N: strings.Text](reg: Registry, msg: N, v: serialization.Val
 // A field named `unknown_fields` (a `serialization.Bytes`, `@[serialization(default)]`) is not a field of the message:
 // it keeps what the decoder does not know.
 //
+// `kind = "group"` on an `Option` or a `List` of a record makes the field a proto2 group. `required`, `json` and
+// `enum_type` say what a registry does not hold: `add_extra[T]` puts them in an `Extra` (at the end of this file).
+//
 // A field without a `tag` has its position in the record as its number (the first field is 1), which is right
 // only until a field is added before another, removed or moved: give every field of a message that is stored or
 // sent to other programs its `tag`. What cannot be a schema traps when the schema is built, with a message that
@@ -1103,13 +1465,17 @@ pub fn encode_value[N: strings.Text](reg: Registry, msg: N, v: serialization.Val
 
 /// On a type: `name`, the message's full name. On a field or a oneof's variant: `tag`, its field number; `kind`,
 /// another encoding of the field's type; `key`, the key type of a map; `unpacked`, a repeated scalar written
-/// unpacked.
+/// unpacked. For an `Extra` (`add_extra[T]`): `required`, `json` (the field's JSON name) and `enum_type` (the full
+/// name of its enum).
 pub attr proto {
     name: str = "",
     tag: u32 = 0,
-    @[key(values = "int32, sint32, sfixed32, enum, int64, sint64, sfixed64, uint32, fixed32, uint64, fixed64, double, float")] kind: str = "",
+    @[key(values = "int32, sint32, sfixed32, enum, int64, sint64, sfixed64, uint32, fixed32, uint64, fixed64, double, float, group")] kind: str = "",
     @[key(values = "string, bool, int32, sint32, sfixed32, int64, sint64, sfixed64, uint32, fixed32, uint64, fixed64")] key: str = "",
     unpacked: bool = false,
+    required: bool = false,
+    json: str = "",
+    enum_type: str = "",
 }
 
 /// What `@[proto(...)]` says of one field, for `Schema.proto_part`.
@@ -1127,8 +1493,8 @@ pub trait Schema {
         comptime if is_enum_type[Self] {
             Members(members_of[Self]())
         } else {
-            if s.kind.len() > 0 { panic("proto: the field {s.name} is a message: `kind` does not apply") }
-            let mut f = field_of(s.num, s.name, MESSAGE, 0)
+            if s.kind.len() > 0 && s.kind != "group" { panic("proto: the field {s.name} is a message: `kind` does not apply") }
+            let mut f = field_of(s.num, s.name, if s.kind == "group" { GROUP } else { MESSAGE }, 0)
             f.msg = name_of[Self]().bytes()
             // (presence comes from the Option around it; `add_record` refuses a message field without one)
             One(f)
@@ -1288,7 +1654,7 @@ pub fn add_record[T](inout reg: Registry) {
             let num: u32 = if attr[proto](f).tag != 0 { attr[proto](f).tag } else { (f.index as u32) + 1 }
             match part_of[f.Type](Spec(num, f.name, attr[proto](f).kind, attr[proto](f).key, attr[proto](f).unpacked)) {
                 One(fl) => {
-                    if fl.kind == MESSAGE && fl.shape == 0 && !fl.presence { panic("proto: {name}.{f.name} is a message: a message field may be absent, so its type is an Option") }
+                    if (fl.kind == MESSAGE || fl.kind == GROUP) && fl.shape == 0 && !fl.presence { panic("proto: {name}.{f.name} is a message: a message field may be absent, so its type is an Option") }
                     check_number(name.copy(), f.name, fl.num, seen)
                     seen.push(fl.num)
                     m.fields.push(fl)
@@ -1352,4 +1718,37 @@ pub fn marshal[T: Schema + serialization.Serialize](reg: Registry, x: T) -> Resu
 /// The message of `T` in `b`.
 pub fn unmarshal[T: Schema + serialization.Deserialize](reg: Registry, b: List[u8]) -> Result[T, serialization.Error] {
     decode(reg, name_of[T](), b)
+}
+
+/// What the attributes of record `T` say beyond its registry, added to `ex`: `@[proto(required)]` (a proto2 required
+/// field), `@[proto(json = "name")]` (its JSON name) and `@[proto(enum_type = "pkg.Enum")]` (the enum of an `i32`
+/// field with `kind = "enum"`, of a list of them or of a map's values; the enum itself is `add_enum_type` or
+/// `Extra.add_enum`). Only `T`'s own fields: call it for each record that has such attributes. The members of a
+/// oneof are described with `Extra.set_enum` and `Extra.set_json_name`.
+pub fn add_extra[T](inout ex: Extra) {
+    let name = name_of[T]()
+    comptime for f in fields(T) {
+        comptime if f.name != "unknown_fields" {
+            if attr[proto](f).required || attr[proto](f).json.len() > 0 || attr[proto](f).enum_type.len() > 0 {
+                let num: u32 = if attr[proto](f).tag != 0 { attr[proto](f).tag } else { (f.index as u32) + 1 }
+                let mut fx = ex.field(name.bytes(), num)
+                if attr[proto](f).required { fx.required = true }
+                if attr[proto](f).json.len() > 0 { fx.json_name = attr[proto](f).json.bytes() }
+                if attr[proto](f).enum_type.len() > 0 { fx.enum_type = attr[proto](f).enum_type.bytes() }
+                ex.set_field(name.bytes(), num, fx)
+            }
+        }
+    }
+}
+
+/// The enum `name` whose values are the variants of the Eider enum `E` (variants without fields), added to `ex`: a
+/// value's name is the variant's, its number the variant's `@[proto(tag = N)]`, or its position (0 for the first)
+/// without one.
+pub fn add_enum_type[E](inout ex: Extra, name: str, closed: bool) {
+    let mut e = enum_type(name, closed)
+    comptime for v in variants(E) {
+        let num: i32 = if attr[proto](v).tag != 0 { attr[proto](v).tag as i32 } else { v.index as i32 }
+        e = e.value(v.name, num)
+    }
+    ex.add_enum(e)
 }

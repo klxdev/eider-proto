@@ -7,6 +7,12 @@
 //	oracle check   <desc.hex> <message> <file>          <file> is the cases with Eider's re-encodings (tests/conformance_test.ei
 //	                                                    emit): ok|err must be what this does, and each re-encoding must
 //	                                                    parse to a message equal to the parsed input (unknown fields too)
+//	oracle json    <desc.hex> <message> <cases>         for each valid case: name, input, protojson's JSON of it (hex; - when
+//	                                                    the message has no JSON form)
+//	oracle jsoncheck <desc.hex> <message> <file>        <file> is that with two more columns from Eider (tests/conformance_test.ei
+//	                                                    json): its own JSON of the input, which protojson must read as the
+//	                                                    input's message (without unknown fields, which JSON does not carry),
+//	                                                    and the wire form it reads from protojson's JSON, likewise
 //
 // The descriptor is the one protobuf-go carries for the conformance suite's proto3 test messages
 // (internal/testprotos/conformance, generated from protobuf's src/google/protobuf/test_messages_proto3.proto).
@@ -22,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -129,9 +136,135 @@ func readCases(path string) []tcase {
 	return cs
 }
 
+// clearUnknown drops the unknown fields of m and of every message in it.
+func clearUnknown(m protoreflect.Message) {
+	m.SetUnknown(nil)
+	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		switch {
+		case fd.IsMap():
+			if fd.MapValue().Message() != nil {
+				v.Map().Range(func(_ protoreflect.MapKey, e protoreflect.Value) bool {
+					clearUnknown(e.Message())
+					return true
+				})
+			}
+		case fd.IsList():
+			if fd.Message() != nil {
+				for i := 0; i < v.List().Len(); i++ {
+					clearUnknown(v.List().Get(i).Message())
+				}
+			}
+		case fd.Message() != nil:
+			clearUnknown(v.Message())
+		}
+		return true
+	})
+}
+
+// resolver finds the test messages and the well-known types for the contents of an Any.
+func resolver(fd protoreflect.FileDescriptor) *dynamicpb.Types {
+	files := &protoregistry.Files{}
+	protoregistry.GlobalFiles.RangeFiles(func(f protoreflect.FileDescriptor) bool {
+		files.RegisterFile(f)
+		return true
+	})
+	files.RegisterFile(fd)
+	return dynamicpb.NewTypes(files)
+}
+
+func jsonGen(fd protoreflect.FileDescriptor, md protoreflect.MessageDescriptor, path string) {
+	types := resolver(fd)
+	for _, c := range readCases(path) {
+		if c.verdict != "ok" {
+			continue
+		}
+		m := dynamicpb.NewMessage(md)
+		if err := (proto.UnmarshalOptions{Resolver: types}).Unmarshal(c.in, m); err != nil {
+			die("%s: %v", c.name, err)
+		}
+		j, err := protojson.MarshalOptions{Resolver: types}.Marshal(m)
+		if err != nil {
+			fmt.Printf("%s x%s -\n", c.name, hex.EncodeToString(c.in))
+		} else {
+			fmt.Printf("%s x%s x%s\n", c.name, hex.EncodeToString(c.in), hex.EncodeToString(j))
+		}
+	}
+}
+
+func jsonCheck(fd protoreflect.FileDescriptor, md protoreflect.MessageDescriptor, path string) {
+	types := resolver(fd)
+	f, err := os.Open(path)
+	if err != nil {
+		die("%v", err)
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 1<<26)
+	n, none, bad := 0, 0, 0
+	unx := func(h string) []byte {
+		b, _ := hex.DecodeString(strings.TrimPrefix(h, "x"))
+		return b
+	}
+	for sc.Scan() {
+		p := strings.Split(sc.Text(), " ")
+		if len(p) != 5 {
+			continue
+		}
+		want := dynamicpb.NewMessage(md)
+		if err := proto.Unmarshal(unx(p[1]), want); err != nil {
+			die("%s: %v", p[0], err)
+		}
+		clearUnknown(want)
+		if p[2] != "-" {
+			// the message the reference's JSON holds: JSON has no place for unknown fields, and none for the number of a NullValue
+			want = dynamicpb.NewMessage(md)
+			if err := (protojson.UnmarshalOptions{Resolver: types}).Unmarshal(unx(p[2]), want); err != nil {
+				die("%s: the reference does not read its own JSON: %v", p[0], err)
+			}
+		}
+		if p[2] == "-" {
+			// no JSON form (a Value that holds nothing, an Any of a type that is not known, ...): Eider must not write one either
+			if p[3] != "-" {
+				fmt.Printf("writes %s: the reference has no JSON for it, Eider wrote %s\n", p[0], unx(p[3]))
+				bad++
+			} else {
+				none++
+			}
+			continue
+		}
+		if p[3] == "-" || p[4] == "-" {
+			fmt.Printf("refuses %s: Eider wrote %q for its JSON and %q from the reference's JSON %s\n", p[0], p[3], p[4], unx(p[2]))
+			bad++
+			continue
+		}
+		have := dynamicpb.NewMessage(md)
+		if err := (protojson.UnmarshalOptions{Resolver: types}).Unmarshal(unx(p[3]), have); err != nil {
+			fmt.Printf("unreadable %s: %v: %s\n", p[0], err, unx(p[3]))
+			bad++
+			continue
+		}
+		if !proto.Equal(want, have) {
+			fmt.Printf("differs %s (Eider's JSON)\n    want %v\n    have %v\n", p[0], want, have)
+			bad++
+			continue
+		}
+		back := dynamicpb.NewMessage(md)
+		if err := proto.Unmarshal(unx(p[4]), back); err != nil || !proto.Equal(want, back) {
+			fmt.Printf("differs %s (Eider's reading of the reference's JSON %s)\n    want %v\n    have %v (%v)\n", p[0], unx(p[2]), want, back, err)
+			bad++
+			continue
+		}
+		n++
+	}
+	fmt.Printf("%d messages as JSON: Eider's JSON read by the reference and the reference's JSON read by Eider are the input's message (%d more have no JSON form for either), %d wrong\n", n, none, bad)
+	if bad > 0 {
+		os.Exit(1)
+	}
+}
+
 func main() {
 	if len(os.Args) < 3 {
-		die("usage: oracle extract|print|gen|check ...")
+		die("usage: oracle extract|print|gen|check|json|jsoncheck ...")
 	}
 	switch os.Args[1] {
 	case "extract":
@@ -143,6 +276,12 @@ func main() {
 	case "gen":
 		_, fd := loadFile(os.Args[2])
 		gen(message(fd, os.Args[3]))
+	case "json":
+		_, fd := loadFile(os.Args[2])
+		jsonGen(fd, message(fd, os.Args[3]), os.Args[4])
+	case "jsoncheck":
+		_, fd := loadFile(os.Args[2])
+		jsonCheck(fd, message(fd, os.Args[3]), os.Args[4])
 	case "check":
 		_, fd := loadFile(os.Args[2])
 		md := message(fd, os.Args[3])

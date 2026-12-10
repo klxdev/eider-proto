@@ -44,5 +44,7 @@ sh tests/golden.sh || fail=1
 sh tests/descriptors.sh || fail=1
 # the conformance suite's proto3 test message against Google's protobuf for Go (tests/conformance.sh; `skip` without go)
 sh tests/conformance.sh || fail=1
+# the official conformance runner against examples/conformance/testee.ei (tests/runner.sh; `skip` without conformance_test_runner)
+sh tests/runner.sh || fail=1
 [ $fail = 0 ] && echo "ALL OK"
 exit $fail

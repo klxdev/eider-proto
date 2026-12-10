@@ -1,0 +1,58 @@
+empty: {}
+{"fullName":"Ada \"L\"\n","id":-7,"ok":true,"big":"18446744073709551615","neg":"-9007199254740993","f32v":4294967295,"d":0.1,"fl":1.5,"data":"AP/+Pg==","tags":["a","é"],"bigNums":["1","-2"],"inners":[{"n":1},{}],"inner":{},"opt":0,"scores":{"x":3},"byId":{"-5":{"n":2}},"flags":{"true":"yes"},"color":1,"colors":[0,5,9],"created":"2023-11-14T22:13:20.120Z","ttl":"-1.500s","shapeName":"sq"}
+round trip: true
+the same bytes as the wire format's round trip: true
+demo.Color: 3 values, BLUE = 5, 1 is GREEN
+{"fullName":"Ada \"L\"\n","id":-7,"ok":true,"big":"18446744073709551615","neg":"-9007199254740993","f32v":4294967295,"d":0.1,"fl":1.5,"data":"AP/+Pg==","tags":["a","é"],"bigNums":["1","-2"],"inners":[{"n":1},{}],"inner":{},"opt":0,"scores":{"x":3},"byId":{"-5":{"n":2}},"flags":{"true":"yes"},"color":"GREEN","colors":["RED","BLUE",9],"createdAt":"2023-11-14T22:13:20.120Z","ttl":"-1.500s","shapeName":"sq"}
+{"tint":"BLUE"}
+enum_numbers: {"tint":5}
+proto_names: {"full_name":"Ada \"L\"\n","id":-7,"ok":true,"big":"18446744073709551615","neg":"-9007199254740993","f32v":4294967295,"d":0.1,"fl":1.5,"data":"AP/+Pg==","tags":["a","é"],"big_nums":["1","-2"],"inners":[{"n":1},{}],"inner":{},"opt":0,"scores":{"x":3},"by_id":{"-5":{"n":2}},"flags":{"true":"yes"},"color":"GREEN","colors":["RED","BLUE",9],"created":"2023-11-14T22:13:20.120Z","ttl":"-1.500s","shape_name":"sq"}
+emit_defaults: {"fullName":"","id":0,"ok":false,"big":"0","neg":"0","f32v":0,"d":0.0,"fl":0.0,"data":"","tags":[],"bigNums":[],"inners":[],"scores":{},"byId":{},"flags":{},"color":"RED","colors":[]}
+names: {"fullName":"a","bigNums":["1","2"],"createdAt":"1969-12-31T23:00:01Z","shapeName":"s"}
+numbers: {"id":-7,"big":"18446744073709551615","neg":"-1000","f32v":1,"d":1.5,"fl":"Infinity","opt":2}
+base64 (URL-safe, unpadded): {"data":"AP/+Pg=="}
+base64 (standard, padded): {"data":"AP/+Pg=="}
+enums: {"color":"BLUE","colors":["GREEN","RED",77],"tint":"GREEN"}
+null: {"shapeName":"x"}
+maps: {"byId":{"12":{"n":1}},"flags":{"false":"no"}}
+escapes: {"fullName":"é😀\t\u0001/"}
+Err: no field called nope
+Err: JSON: a key is there twice at byte 14
+Err: full_name: the field is there twice
+Err: shapeName: two members of one oneof
+Err: id: the number is out of the field's range
+Err: id: the number is not an integer of the field's range
+Err: big: a negative number for an unsigned field
+Err: fl: the number is out of a float's range
+Err: ok: expected true or false
+Err: tags[1]: null is not an element of a repeated field
+Err: scores.a: null is not a map value
+Err: byId.x: a map key that is not an integer
+Err: color: not a value of the enum: PURPLE
+Err: data: expected base64
+Err: createdAt: not a Timestamp (RFC 3339, years 0001 to 9999)
+Err: ttl: not a Duration (seconds with up to 9 fraction digits and `s`)
+Err: JSON: expected a key at byte 9
+Err: JSON: an unpaired surrogate at byte 20
+Err: JSON: expected a key at byte 1
+Err: inners[0]: expected an object for a message
+ignore_unknown: {"id":4,"colors":["RED","BLUE"]}
+{"extra":{"@type":"type.googleapis.com/demo.Inner","n":9}}
+Any round trip: true
+{"extra":{"@type":"type.googleapis.com/google.protobuf.Duration","value":"3.000001s"}}
+Any of a Duration round trip: true
+Err: extra: no message called demo.Missing
+Err: extra: an Any without @type
+Err: extra: the message in the Any does not decode: a truncated varint
+Err: created: a Timestamp out of range
+{"createdAt":"0001-01-01T00:00:00.000000001Z"}
+Err: ttl: a Duration out of range
+{"mask":"user.displayName,photo"}
+FieldMask round trip: true
+Err: mask: a FieldMask path that JSON cannot hold
+Err: mask: a FieldMask path that is not field names with dots between them
+Err: mask: a FieldMask path in JSON is lowerCamelCase
+from_wire is encode: true
+to_wire: true
+json_name: fooBarBaz2x
+json_name: type

@@ -1,0 +1,1715 @@
+//! proto/protojson: ProtoJSON, the canonical JSON form of protobuf messages (the "JSON mapping" of the proto3 language
+//! guide), for the messages of a `proto.Registry`: generated ones, records that derive `Schema`, and schemas read
+//! from descriptors (`proto/reflect`).
+//!
+//!     let reg = proto.schema[Person]()
+//!     let text = protojson.marshal(reg, person)?                  // {"name":"Ada","id":"42","emails":["a@b.c"]}
+//!     let back = protojson.unmarshal[Person](reg, text)?
+//!
+//!     // with enum names, JSON names and proto2 rules from a generated module's descriptors
+//!     let ex = reflect.extra_of(descs)?
+//!     let text = protojson.encode(api.registry(), ex, "api.Request", request)?
+//!     let req: api.Request = protojson.decode(api.registry(), ex, "api.Request", text)?
+//!
+//! Writing: a field's key is its JSON name (the lowerCamelCase of its name, or the `json_name` an `Extra` holds); a
+//! field without presence is left out when it is zero, empty or false, a field with presence when it is absent;
+//! 64-bit integers are strings; `bytes` are base64 (standard alphabet, padded); `NaN`, `Infinity` and `-Infinity`
+//! are strings; an enum value is its name when the `Extra` knows the field's enum and the number has one, else the
+//! number; a map is an object (integer and bool keys as strings); a oneof's member is written as a field.
+//! Reading takes all of that and what the mapping also allows: a field under its `.proto` name, numbers as strings
+//! and with exponents (`1e3` for an integer), URL-safe and unpadded base64, an enum as its number, `null` for any
+//! field (the field is then absent or at its default). What is refused: a key that is no field (unless
+//! `Options.ignore_unknown`), a key twice, two members of one oneof, a number out of the field's range or with a
+//! fraction for an integer, `null` inside a repeated field or as a map's value, and JSON that RFC 8259 does not
+//! allow (trailing commas, comments, single quotes, unpaired surrogates, invalid UTF-8).
+//!
+//! The well-known types have their own forms when the registry holds them (`proto/wkt`, generated as any other
+//! file): `Timestamp` (RFC 3339, UTC with `Z`, 0, 3, 6 or 9 fraction digits; any offset is read), `Duration` (`"1.5s"`),
+//! `FieldMask` (`"a.b,cD"`), the wrappers (the bare value), `Struct`, `Value` and `ListValue` (any JSON), `NullValue`
+//! (`null`), and `Any`: `{{"@type": "type.googleapis.com/pkg.Msg", ...}}`, the message's own fields next to `@type`, or
+//! `"value"` for a type with a form of its own. An `Any` is written and read through the registry, which is the type
+//! registry: the message it holds must be in it. `Empty` is `{{}}`.
+//!
+//! Everything goes through `serialization.Value` (`encode_value`, `decode_value`): a typed call is `to_value` or
+//! `from_value` around it, as the wire format's are. The JSON reader and writer are this module's own (eider-proto
+//! depends on no other package). Pure Eider; no capability.
+
+import std.bytes
+import std.encoding
+import std.math
+import std.serialization
+import std.strings
+import std.utf8
+import proto
+
+/// `emit_defaults`: fields without presence are written even when zero or empty. `proto_names`: keys are the
+/// `.proto` field names, not the JSON names. `enum_numbers`: enum values are written as numbers. `ignore_unknown`:
+/// a key that is no field, and an enum name that is no value, are skipped when reading. `max_depth`: how deep JSON
+/// values may nest.
+pub type Options = { emit_defaults: bool, proto_names: bool, enum_numbers: bool, ignore_unknown: bool, max_depth: usize }
+
+pub fn options() -> Options { Options(false, false, false, false, 100) }
+
+// ---- JSON: a strict reader ----
+
+type Member = { key: List[u8], val: J }
+
+/// A JSON value; a number keeps its text.
+type J = | JNull | JBool(bool) | JNum(List[u8]) | JStr(List[u8]) | JArr(List[J]) | JObj(List[Member])
+
+type Rd = { s: List[u8], pos: usize, max: usize }
+
+fn jerr(r: Rd, why: str) -> String {
+    let mut m = String.from("JSON: ")
+    m.push_str(why)
+    m.push_str(" at byte ")
+    m.append(String.from_int(r.pos as i64))
+    m
+}
+
+fn skip_ws(inout r: Rd) {
+    while r.pos < r.s.len() {
+        let c = r.s[r.pos]
+        if c == 32 || c == 9 || c == 10 || c == 13 { r.pos += 1 } else { break }
+    }
+}
+
+fn hex4(r: Rd, at: usize) -> Option[u32] {
+    if at + 4 > r.s.len() { return None }
+    let mut v: u32 = 0
+    let mut i: usize = 0
+    while i < 4 {
+        let c = r.s[at + i]
+        i += 1
+        let d: u32 = if c >= 48 && c <= 57 { (c - 48) as u32 } else if c >= 97 && c <= 102 { (c - 87) as u32 } else if c >= 65 && c <= 70 { (c - 55) as u32 } else { 99 }
+        if d == 99 { return None }
+        v = v * 16 + d
+    }
+    Some(v)
+}
+
+/// The string whose opening quote is at `r.pos`.
+fn read_string(inout r: Rd) -> Result[List[u8], String] {
+    r.pos += 1
+    let mut out: List[u8] = List.new()
+    while true {
+        if r.pos >= r.s.len() { return Err(jerr(r, "a string that is not closed")) }
+        let c = r.s[r.pos]
+        if c == 34 {
+            r.pos += 1
+            return Ok(out)
+        }
+        if c < 32 { return Err(jerr(r, "a control character in a string")) }
+        if c != 92 {
+            out.push(c)
+            r.pos += 1
+            continue
+        }
+        if r.pos + 1 >= r.s.len() { return Err(jerr(r, "a string that is not closed")) }
+        let e = r.s[r.pos + 1]
+        r.pos += 2
+        if e == 34 || e == 92 || e == 47 {
+            out.push(e)
+        } else if e == 98 {
+            out.push(8)
+        } else if e == 102 {
+            out.push(12)
+        } else if e == 110 {
+            out.push(10)
+        } else if e == 114 {
+            out.push(13)
+        } else if e == 116 {
+            out.push(9)
+        } else if e == 117 {
+            let hi = match hex4(r, r.pos) {
+                Some(x) => x
+                None => { return Err(jerr(r, "a \\u escape without four hex digits")) }
+            }
+            r.pos += 4
+            if hi >= 56320 && hi <= 57343 { return Err(jerr(r, "an unpaired surrogate")) }
+            if hi >= 55296 && hi <= 56319 {
+                if r.pos + 6 > r.s.len() || r.s[r.pos] != 92 || r.s[r.pos + 1] != 117 { return Err(jerr(r, "an unpaired surrogate")) }
+                let lo = match hex4(r, r.pos + 2) {
+                    Some(x) => x
+                    None => { return Err(jerr(r, "a \\u escape without four hex digits")) }
+                }
+                if lo < 56320 || lo > 57343 { return Err(jerr(r, "an unpaired surrogate")) }
+                r.pos += 6
+                utf8.push(inout out, 65536 + ((hi - 55296) << (10 as u32)) + (lo - 56320))
+            } else {
+                utf8.push(inout out, hi)
+            }
+        } else {
+            return Err(jerr(r, "an unknown escape"))
+        }
+    }
+    Ok(out)
+}
+
+/// The end of the JSON number that starts at `at` in `s` (None: not a number).
+fn number_end(s: List[u8], at: usize) -> Option[usize] {
+    let n = s.len()
+    let mut p = at.copy()
+    if p < n && s[p] == 45 { p += 1 }
+    if p >= n { return None }
+    if s[p] == 48 {
+        p += 1
+    } else if s[p] >= 49 && s[p] <= 57 {
+        while p < n && bytes.is_digit(s[p]) { p += 1 }
+    } else {
+        return None
+    }
+    if p < n && s[p] == 46 {
+        p += 1
+        if p >= n || !bytes.is_digit(s[p]) { return None }
+        while p < n && bytes.is_digit(s[p]) { p += 1 }
+    }
+    if p < n && (s[p] == 101 || s[p] == 69) {
+        p += 1
+        if p < n && (s[p] == 43 || s[p] == 45) { p += 1 }
+        if p >= n || !bytes.is_digit(s[p]) { return None }
+        while p < n && bytes.is_digit(s[p]) { p += 1 }
+    }
+    Some(p)
+}
+
+fn read_word(inout r: Rd, word: str, v: J) -> Result[J, String] {
+    let w = word.bytes()
+    if r.pos + w.len() > r.s.len() || !bytes.eq(r.s.slice(r.pos, r.pos + w.len()), w) { return Err(jerr(r, "not a JSON value")) }
+    r.pos += w.len()
+    Ok(v)
+}
+
+fn read_value(inout r: Rd, depth: usize) -> Result[J, String] {
+    skip_ws(inout r)
+    if r.pos >= r.s.len() { return Err(jerr(r, "the text ends where a value should be")) }
+    let c = r.s[r.pos]
+    if c == 123 {
+        if depth >= r.max { return Err(jerr(r, "values are nested too deeply")) }
+        r.pos += 1
+        let mut ms: List[Member] = List.new()
+        skip_ws(inout r)
+        if r.pos < r.s.len() && r.s[r.pos] == 125 {
+            r.pos += 1
+            return Ok(JObj(ms))
+        }
+        while true {
+            skip_ws(inout r)
+            if r.pos >= r.s.len() || r.s[r.pos] != 34 { return Err(jerr(r, "expected a key")) }
+            let k = read_string(inout r)?
+            for m in ms {
+                if bytes.eq(m.key, k) { return Err(jerr(r, "a key is there twice")) }
+            }
+            skip_ws(inout r)
+            if r.pos >= r.s.len() || r.s[r.pos] != 58 { return Err(jerr(r, "expected `:`")) }
+            r.pos += 1
+            let v = read_value(inout r, depth + 1)?
+            ms.push(Member(k, v))
+            skip_ws(inout r)
+            if r.pos < r.s.len() && r.s[r.pos] == 44 {
+                r.pos += 1
+            } else if r.pos < r.s.len() && r.s[r.pos] == 125 {
+                r.pos += 1
+                break
+            } else {
+                return Err(jerr(r, "expected `,` or the end of the object"))
+            }
+        }
+        return Ok(JObj(ms))
+    }
+    if c == 91 {
+        if depth >= r.max { return Err(jerr(r, "values are nested too deeply")) }
+        r.pos += 1
+        let mut xs: List[J] = List.new()
+        skip_ws(inout r)
+        if r.pos < r.s.len() && r.s[r.pos] == 93 {
+            r.pos += 1
+            return Ok(JArr(xs))
+        }
+        while true {
+            let v = read_value(inout r, depth + 1)?
+            xs.push(v)
+            skip_ws(inout r)
+            if r.pos < r.s.len() && r.s[r.pos] == 44 {
+                r.pos += 1
+            } else if r.pos < r.s.len() && r.s[r.pos] == 93 {
+                r.pos += 1
+                break
+            } else {
+                return Err(jerr(r, "expected `,` or the end of the array"))
+            }
+        }
+        return Ok(JArr(xs))
+    }
+    if c == 34 {
+        let s = read_string(inout r)?
+        return Ok(JStr(s))
+    }
+    if c == 116 { return read_word(inout r, "true", JBool(true)) }
+    if c == 102 { return read_word(inout r, "false", JBool(false)) }
+    if c == 110 { return read_word(inout r, "null", JNull) }
+    match number_end(r.s, r.pos) {
+        Some(e) => {
+            let t = r.s.slice(r.pos, e)
+            r.pos = e
+            Ok(JNum(t))
+        }
+        None => Err(jerr(r, "not a JSON value"))
+    }
+}
+
+fn read_json(src: List[u8], max_depth: usize) -> Result[J, String] {
+    let mut r = Rd(src, 0, max_depth)
+    match utf8.first_invalid(r.s) {
+        Some(i) => {
+            r.pos = i
+            return Err(jerr(r, "invalid UTF-8"))
+        }
+        None => {}
+    }
+    let v = read_value(inout r, 0)?
+    skip_ws(inout r)
+    if r.pos < r.s.len() { return Err(jerr(r, "text after the value")) }
+    Ok(v)
+}
+
+// ---- JSON: writing ----
+
+fn put(inout out: List[u8], t: str) { out.extend(t.bytes()) }
+
+fn put_hex4(inout out: List[u8], c: u32) {
+    let digits = "0123456789abcdef".bytes()
+    out.push(92)
+    out.push(117)
+    out.push(digits[((c >> (12 as u32)) & 15) as usize])
+    out.push(digits[((c >> (8 as u32)) & 15) as usize])
+    out.push(digits[((c >> (4 as u32)) & 15) as usize])
+    out.push(digits[(c & 15) as usize])
+}
+
+/// `s` as a JSON string. Bytes that are not UTF-8 become U+FFFD, so the output is valid JSON.
+fn put_string(inout out: List[u8], s: List[u8]) {
+    let t = if utf8.valid(s) { s } else { utf8.lossy(s).bytes() }
+    out.push(34)
+    for c in t {
+        if c == 34 {
+            out.push(92)
+            out.push(34)
+        } else if c == 92 {
+            out.push(92)
+            out.push(92)
+        } else if c == 10 {
+            out.push(92)
+            out.push(110)
+        } else if c == 13 {
+            out.push(92)
+            out.push(114)
+        } else if c == 9 {
+            out.push(92)
+            out.push(116)
+        } else if c < 32 {
+            put_hex4(inout out, c as u32)
+        } else {
+            out.push(c)
+        }
+    }
+    out.push(34)
+}
+
+// ---- numbers ----
+
+/// The integer a JSON number is: its sign and magnitude. None when it has a fraction (`1.5`; `1.0` and `1e3` are
+/// integers) or does not fit in 64 bits.
+fn integer_of(t: List[u8]) -> Option[(bool, u64)] {
+    let n = t.len()
+    let mut p: usize = 0
+    let neg = n > 0 && t[0] == 45
+    if neg { p = 1 }
+    let mut digits: List[u8] = List.new()
+    while p < n && bytes.is_digit(t[p]) {
+        digits.push(t[p])
+        p += 1
+    }
+    let mut frac: i64 = 0
+    if p < n && t[p] == 46 {
+        p += 1
+        while p < n && bytes.is_digit(t[p]) {
+            digits.push(t[p])
+            frac += 1
+            p += 1
+        }
+    }
+    let mut exp: i64 = 0
+    if p < n && (t[p] == 101 || t[p] == 69) {
+        p += 1
+        let mut eneg = false
+        if p < n && (t[p] == 43 || t[p] == 45) {
+            eneg = t[p] == 45
+            p += 1
+        }
+        while p < n && bytes.is_digit(t[p]) {
+            if exp < 100000 { exp = exp * 10 + ((t[p] - 48) as i64) }
+            p += 1
+        }
+        if eneg { exp = 0 - exp }
+    }
+    // the digits without leading zeros, times 10^e
+    let mut lead: usize = 0
+    while lead < digits.len() && digits[lead] == 48 { lead += 1 }
+    let mut d = digits.slice(lead, digits.len())
+    if d.len() == 0 { return Some((neg, 0)) }
+    let mut e = exp - frac
+    while e < 0 {
+        if d.len() == 0 || d[d.len() - 1] != 48 { return None }
+        d.truncate(d.len() - 1)
+        e += 1
+    }
+    if (d.len() as i64) + e > 20 { return None }
+    let mut v: u64 = 0
+    let mut k: i64 = 0
+    let total = (d.len() as i64) + e
+    while k < total {
+        let dig: u64 = if (k as usize) < d.len() { (d[k as usize] - 48) as u64 } else { 0 }
+        if v > 1844674407370955161 || (v == 1844674407370955161 && dig > 5) { return None }
+        v = v * 10 + dig
+        k += 1
+    }
+    Some((neg, v))
+}
+
+fn is_number(t: List[u8]) -> bool {
+    match number_end(t, 0) {
+        Some(e) => e == t.len() && t.len() > 0
+        None => false
+    }
+}
+
+fn bad(path: List[u8], why: str) -> serialization.Error { serialization.error_at(path, why.bytes()) }
+
+fn bad_s(path: List[u8], why: String) -> serialization.Error { serialization.error_at(path, why.bytes()) }
+
+/// The integer of `kind` in a JSON number or a string that holds one.
+fn int_from(kind: i32, j: J, path: List[u8]) -> Result[serialization.Value, serialization.Error] {
+    let t = match j {
+        JNum(x) => x
+        JStr(x) => {
+            if !is_number(x) { return Err(bad(path, "expected an integer")) }
+            x
+        }
+        _ => { return Err(bad(path, "expected an integer")) }
+    }
+    int_from_text(kind, t, path)
+}
+
+fn int_from_text(kind: i32, t: List[u8], path: List[u8]) -> Result[serialization.Value, serialization.Error] {
+    let r = match integer_of(t) {
+        Some(x) => x
+        None => { return Err(bad(path, "the number is not an integer of the field's range")) }
+    }
+    let (neg, mag) = r
+    let unsigned = kind == proto.UINT32 || kind == proto.UINT64 || kind == proto.FIXED32 || kind == proto.FIXED64
+    if unsigned {
+        if neg && mag != 0 { return Err(bad(path, "a negative number for an unsigned field")) }
+        if (kind == proto.UINT32 || kind == proto.FIXED32) && mag > 4294967295 { return Err(bad(path, "the number does not fit in 32 bits")) }
+        return Ok(serialization.VUint(mag))
+    }
+    let wide = kind == proto.INT64 || kind == proto.SINT64 || kind == proto.SFIXED64
+    if neg {
+        let lim: u64 = if wide { 9223372036854775808 } else { 2147483648 }
+        if mag > lim { return Err(bad(path, "the number is out of the field's range")) }
+        if mag == 9223372036854775808 { return Ok(serialization.VInt((0 - 9223372036854775807) - 1)) }
+        return Ok(serialization.VInt(0 - (mag as i64)))
+    }
+    let lim: u64 = if wide { 9223372036854775807 } else { 2147483647 }
+    if mag > lim { return Err(bad(path, "the number is out of the field's range")) }
+    Ok(serialization.VInt(mag as i64))
+}
+
+fn is_nan(f: f64) -> bool { f != f }
+
+fn is_inf(f: f64) -> bool { f == math.infinity() || f == math.neg_infinity() }
+
+fn float_from(kind: i32, j: J, path: List[u8]) -> Result[serialization.Value, serialization.Error] {
+    let t = match j {
+        JNum(x) => x
+        JStr(x) => {
+            // (the quiet NaN with no sign: `0.0 / 0.0` has one sign when it is computed and the other when it is folded)
+            if bytes.eq(x, "NaN".bytes()) { return Ok(serialization.VFloat(f64.from_bits(9221120237041090560))) }
+            if bytes.eq(x, "Infinity".bytes()) { return Ok(serialization.VFloat(math.infinity())) }
+            if bytes.eq(x, "-Infinity".bytes()) { return Ok(serialization.VFloat(math.neg_infinity())) }
+            if !is_number(x) { return Err(bad(path, "expected a number")) }
+            x
+        }
+        _ => { return Err(bad(path, "expected a number")) }
+    }
+    let s = proto.text_of(t)
+    if kind == proto.FLOAT {
+        match strings.parse_f32(s) {
+            Ok(f) => {
+                let w = f as f64
+                if is_inf(w) { return Err(bad(path, "the number is out of a float's range")) }
+                return Ok(serialization.VFloat(w))
+            }
+            Err(e) => { return Err(bad(path, "expected a number")) }
+        }
+    }
+    match strings.parse_f64(s) {
+        Ok(f) => {
+            if is_inf(f) { return Err(bad(path, "the number is out of a double's range")) }
+            Ok(serialization.VFloat(f))
+        }
+        Err(e) => Err(bad(path, "expected a number"))
+    }
+}
+
+fn put_float(inout out: List[u8], kind: i32, f: f64) {
+    if is_nan(f) {
+        put(inout out, "\"NaN\"")
+    } else if f == math.infinity() {
+        put(inout out, "\"Infinity\"")
+    } else if f == math.neg_infinity() {
+        put(inout out, "\"-Infinity\"")
+    } else if kind == proto.FLOAT && f <= 3.4028234663852886e38 && f >= -3.4028234663852886e38 {
+        let s: f32 = f as f32
+        out.extend(s.to_string().bytes())
+    } else {
+        out.extend(f.to_string().bytes())
+    }
+}
+
+// ---- base64 ----
+
+/// Standard or URL-safe alphabet, padded or not.
+fn unbase64(s: List[u8]) -> Option[List[u8]] {
+    let mut n = s.len()
+    let mut pad: usize = 0
+    while n > 0 && s[n - 1] == 61 && pad < 2 {
+        n -= 1
+        pad += 1
+    }
+    if n % 4 == 1 { return None }
+    if pad > 0 && (n + pad) % 4 != 0 { return None }
+    let mut out: List[u8] = List.new()
+    let mut acc: u32 = 0
+    let mut bits: u32 = 0
+    for i in 0..n {
+        let c = s[i]
+        let v: u32 = if c >= 65 && c <= 90 { (c - 65) as u32 } else if c >= 97 && c <= 122 { (c - 71) as u32 } else if c >= 48 && c <= 57 { (c + 4) as u32 } else if c == 43 || c == 45 { 62 } else if c == 47 || c == 95 { 63 } else { 99 }
+        if v == 99 { return None }
+        acc = ((acc << (6 as u32)) | v) & 16777215
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push(((acc >> bits) & 255) as u8)
+        }
+    }
+    Some(out)
+}
+
+// ---- time ----
+
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if (a % b != 0) && ((a < 0) != (b < 0)) { return q - 1 }
+    q
+}
+
+/// Days since 1970-01-01 of a date in the proleptic Gregorian calendar.
+fn days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z0: i64) -> (i64, i64, i64) {
+    let z = z0 + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yy = if m <= 2 { y + 1 } else { y }
+    (yy, m, d)
+}
+
+fn days_in(y: i64, m: i64) -> i64 {
+    if m == 2 {
+        if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { return 29 }
+        return 28
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 { return 30 }
+    31
+}
+
+/// `n` digits at `at` as a number (None: not all digits, or past the end).
+fn digits_at(s: List[u8], at: usize, n: usize) -> Option[i64] {
+    if at + n > s.len() { return None }
+    let mut v: i64 = 0
+    for i in 0..n {
+        let c = s[at + i]
+        if !bytes.is_digit(c) { return None }
+        v = v * 10 + ((c - 48) as i64)
+    }
+    Some(v)
+}
+
+fn put_padded(inout out: List[u8], v: i64, width: usize) {
+    let t = bytes.from_i64(v)
+    let mut i = t.len()
+    while i < width {
+        out.push(48)
+        i += 1
+    }
+    out.extend(t)
+}
+
+/// `.` and 3, 6 or 9 digits of `nanos` (nothing for 0).
+fn put_fraction(inout out: List[u8], nanos: i64) {
+    if nanos == 0 { return }
+    out.push(46)
+    if nanos % 1000000 == 0 {
+        put_padded(inout out, nanos / 1000000, 3)
+    } else if nanos % 1000 == 0 {
+        put_padded(inout out, nanos / 1000, 6)
+    } else {
+        put_padded(inout out, nanos, 9)
+    }
+}
+
+/// A fraction `.ddd` at `p` (1 to 9 digits): the nanoseconds and the position after it; `(0, p)` without one.
+fn fraction_at(s: List[u8], p: usize) -> Option[(i64, usize)] {
+    if p >= s.len() || s[p] != 46 { return Some((0, p)) }
+    let mut q = p + 1
+    let mut v: i64 = 0
+    let mut n = 0
+    while q < s.len() && bytes.is_digit(s[q]) {
+        if n >= 9 { return None }
+        v = v * 10 + ((s[q] - 48) as i64)
+        n += 1
+        q += 1
+    }
+    if n == 0 { return None }
+    while n < 9 {
+        v = v * 10
+        n += 1
+    }
+    Some((v, q))
+}
+
+const TS_MIN: i64 = -62135596800
+const TS_MAX: i64 = 253402300799
+
+/// RFC 3339 to seconds since 1970 and nanoseconds.
+fn parse_timestamp(s: List[u8]) -> Option[(i64, i64)] {
+    if s.len() < 20 { return None }
+    let y = digits_at(s, 0, 4)?
+    let mo = digits_at(s, 5, 2)?
+    let d = digits_at(s, 8, 2)?
+    let h = digits_at(s, 11, 2)?
+    let mi = digits_at(s, 14, 2)?
+    let sec = digits_at(s, 17, 2)?
+    if s[4] != 45 || s[7] != 45 || s[10] != 84 || s[13] != 58 || s[16] != 58 { return None }
+    if mo < 1 || mo > 12 || d < 1 || d > days_in(y, mo) || h > 23 || mi > 59 || sec > 59 { return None }
+    let fr = fraction_at(s, 19)?
+    let (nanos, p) = fr
+    let mut off: i64 = 0
+    if p < s.len() && s[p] == 90 {
+        if p + 1 != s.len() { return None }
+    } else if p < s.len() && (s[p] == 43 || s[p] == 45) {
+        if p + 6 != s.len() || s[p + 3] != 58 { return None }
+        let oh = digits_at(s, p + 1, 2)?
+        let om = digits_at(s, p + 4, 2)?
+        if oh > 23 || om > 59 { return None }
+        off = oh * 3600 + om * 60
+        if s[p] == 45 { off = 0 - off }
+    } else {
+        return None
+    }
+    let secs = days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + sec - off
+    if secs < TS_MIN || secs > TS_MAX { return None }
+    Some((secs, nanos))
+}
+
+fn format_timestamp(secs: i64, nanos: i64) -> Option[List[u8]] {
+    if secs < TS_MIN || secs > TS_MAX || nanos < 0 || nanos > 999999999 { return None }
+    let days = floor_div(secs, 86400)
+    let rem = secs - days * 86400
+    let (y, m, d) = civil_from_days(days)
+    let mut out: List[u8] = List.new()
+    put_padded(inout out, y, 4)
+    out.push(45)
+    put_padded(inout out, m, 2)
+    out.push(45)
+    put_padded(inout out, d, 2)
+    out.push(84)
+    put_padded(inout out, rem / 3600, 2)
+    out.push(58)
+    put_padded(inout out, (rem % 3600) / 60, 2)
+    out.push(58)
+    put_padded(inout out, rem % 60, 2)
+    put_fraction(inout out, nanos)
+    out.push(90)
+    Some(out)
+}
+
+const DUR_MAX: i64 = 315576000000
+
+fn parse_duration(s: List[u8]) -> Option[(i64, i64)] {
+    let n = s.len()
+    if n < 2 || s[n - 1] != 115 { return None }
+    let mut p: usize = 0
+    let neg = s[0] == 45
+    if neg { p = 1 }
+    let mut secs: i64 = 0
+    let mut nd = 0
+    while p < n && bytes.is_digit(s[p]) {
+        if nd >= 13 { return None }
+        secs = secs * 10 + ((s[p] - 48) as i64)
+        nd += 1
+        p += 1
+    }
+    if nd == 0 { return None }
+    let fr = fraction_at(s, p)?
+    let (nanos, q) = fr
+    if q + 1 != n { return None }
+    if secs > DUR_MAX { return None }
+    if neg { return Some((0 - secs, 0 - nanos)) }
+    Some((secs, nanos))
+}
+
+fn format_duration(secs: i64, nanos: i64) -> Option[List[u8]] {
+    if secs > DUR_MAX || secs < 0 - DUR_MAX || nanos > 999999999 || nanos < -999999999 { return None }
+    if (secs > 0 && nanos < 0) || (secs < 0 && nanos > 0) { return None }
+    let mut out: List[u8] = List.new()
+    if secs < 0 || nanos < 0 { out.push(45) }
+    let a = if secs < 0 { 0 - secs } else { secs }
+    let b = if nanos < 0 { 0 - nanos } else { nanos }
+    out.extend(bytes.from_i64(a))
+    put_fraction(inout out, b)
+    out.push(115)
+    Some(out)
+}
+
+// ---- the mapping ----
+
+type Cx = { reg: proto.Registry, ex: proto.Extra, opt: Options }
+
+const NULL_VALUE: str = "google.protobuf.NullValue"
+
+/// 0 an ordinary message; 1 Timestamp, 2 Duration, 3 FieldMask, 4 a wrapper, 5 Struct, 6 Value, 7 ListValue, 8 Any.
+fn special(name: List[u8]) -> i32 {
+    let p = "google.protobuf.".bytes()
+    if !bytes.starts_with(name, p) { return 0 }
+    let n = name.slice(p.len(), name.len())
+    if bytes.eq(n, "Timestamp".bytes()) { return 1 }
+    if bytes.eq(n, "Duration".bytes()) { return 2 }
+    if bytes.eq(n, "FieldMask".bytes()) { return 3 }
+    if bytes.eq(n, "Struct".bytes()) { return 5 }
+    if bytes.eq(n, "Value".bytes()) { return 6 }
+    if bytes.eq(n, "ListValue".bytes()) { return 7 }
+    if bytes.eq(n, "Any".bytes()) { return 8 }
+    if bytes.eq(n, "DoubleValue".bytes()) || bytes.eq(n, "FloatValue".bytes()) || bytes.eq(n, "Int64Value".bytes()) || bytes.eq(n, "UInt64Value".bytes()) || bytes.eq(n, "Int32Value".bytes()) || bytes.eq(n, "UInt32Value".bytes()) || bytes.eq(n, "BoolValue".bytes()) || bytes.eq(n, "StringValue".bytes()) || bytes.eq(n, "BytesValue".bytes()) { return 4 }
+    0
+}
+
+fn find_msg(cx: Cx, name: List[u8], path: List[u8]) -> Result[proto.Message, serialization.Error] {
+    match cx.reg.find(name) {
+        Some(m) => Ok(m)
+        None => {
+            let mut w = String.from("no message called ")
+            w.append(proto.text_of(name))
+            Err(bad_s(path, w))
+        }
+    }
+}
+
+/// The field of `m` with number `num` (a well-known type's), None when the registry's message has another shape.
+fn field_numbered(m: proto.Message, num: u32) -> Option[proto.Field] {
+    for f in m.fields {
+        if f.num == num { return Some(f) }
+    }
+    None
+}
+
+fn need_field(m: proto.Message, num: u32, path: List[u8]) -> Result[proto.Field, serialization.Error] {
+    match field_numbered(m, num) {
+        Some(f) => Ok(f)
+        None => {
+            let mut w = String.from("the registry's ")
+            w.append(proto.text_of(m.name))
+            w.push_str(" is not the well-known type")
+            Err(bad_s(path, w))
+        }
+    }
+}
+
+fn entry_of(es: List[serialization.Entry], name: List[u8]) -> serialization.Value {
+    for e in es {
+        if bytes.eq(e.key, name) { return e.value }
+    }
+    serialization.VNull
+}
+
+fn entries_of(v: serialization.Value, path: List[u8]) -> Result[List[serialization.Entry], serialization.Error] {
+    match v {
+        serialization.VMap(es) => Ok(es)
+        _ => Err(bad(path, "expected a message"))
+    }
+}
+
+fn i64_of(v: serialization.Value) -> Option[i64] {
+    match v {
+        serialization.VInt(n) => Some(n)
+        serialization.VUint(u) => { if u > 9223372036854775807 { None } else { Some(u as i64) } }
+        serialization.VNull => Some(0)
+        _ => None
+    }
+}
+
+fn u64_of(v: serialization.Value) -> Option[u64] {
+    match v {
+        serialization.VUint(u) => Some(u)
+        serialization.VInt(n) => { if n < 0 { None } else { Some(n as u64) } }
+        serialization.VNull => Some(0)
+        _ => None
+    }
+}
+
+fn zero_of(kind: i32) -> serialization.Value {
+    if kind == proto.UINT32 || kind == proto.UINT64 || kind == proto.FIXED32 || kind == proto.FIXED64 { return serialization.VUint(0) }
+    if kind == proto.BOOL { return serialization.VBool(false) }
+    if kind == proto.DOUBLE || kind == proto.FLOAT { return serialization.VFloat(0.0) }
+    if kind == proto.STRING { return serialization.VStr(List.new()) }
+    if kind == proto.BYTES { return serialization.VBytes(List.new()) }
+    if kind == proto.MESSAGE || kind == proto.GROUP { return serialization.VNull }
+    serialization.VInt(0)
+}
+
+fn is_zero(v: serialization.Value) -> bool {
+    match v {
+        serialization.VNull => true
+        serialization.VBool(b) => !b
+        serialization.VInt(n) => n == 0
+        serialization.VUint(u) => u == 0
+        serialization.VFloat(f) => f.to_bits() == 0
+        serialization.VStr(s) => s.len() == 0
+        serialization.VBytes(s) => s.len() == 0
+        _ => false
+    }
+}
+
+fn same(a: serialization.Value, b: serialization.Value) -> bool {
+    match a {
+        serialization.VBool(x) => { match b { serialization.VBool(y) => x == y, _ => false } }
+        serialization.VInt(x) => { match i64_of(b) { Some(y) => x == y, None => false } }
+        serialization.VUint(x) => { match u64_of(b) { Some(y) => x == y, None => false } }
+        serialization.VFloat(x) => { match b { serialization.VFloat(y) => x.to_bits() == y.to_bits(), _ => false } }
+        serialization.VStr(x) => { match b { serialization.VStr(y) => bytes.eq(x, y), _ => false } }
+        serialization.VBytes(x) => { match b { serialization.VBytes(y) => bytes.eq(x, y), _ => false } }
+        _ => false
+    }
+}
+
+/// The JSON key of a field: `fx` is what the Extra knows of it, `member` whether it is a oneof's member (its registry
+/// name is then the variant's: `OneofUint32`).
+fn json_key(cx: Cx, f: proto.Field, fx: proto.FieldExtra, member: bool) -> List[u8] {
+    if cx.opt.proto_names { return proto_key(f, fx, member) }
+    if fx.json_name.len() > 0 { return fx.json_name }
+    if member && !f.name.contains(95) && f.name.len() > 0 && f.name[0] >= 65 && f.name[0] <= 90 {
+        let mut k = f.name.copy()
+        k[0] = k[0] + 32
+        return k
+    }
+    proto.json_name(f.name)
+}
+
+/// The `.proto` name of a field: the Extra's, else the registry's (without the `_` the generator adds to a word Eider reserves).
+fn proto_key(f: proto.Field, fx: proto.FieldExtra, member: bool) -> List[u8] {
+    if fx.proto_name.len() > 0 { return fx.proto_name }
+    if member && !f.name.contains(95) && f.name.len() > 0 && f.name[0] >= 65 && f.name[0] <= 90 {
+        // a variant's name back to snake_case
+        let mut k: List[u8] = List.new()
+        for c in f.name {
+            if c >= 65 && c <= 90 {
+                if k.len() > 0 { k.push(95) }
+                k.push(c + 32)
+            } else {
+                k.push(c)
+            }
+        }
+        return k
+    }
+    if f.name.len() > 1 && f.name[f.name.len() - 1] == 95 { return f.name.slice(0, f.name.len() - 1) }
+    f.name
+}
+
+fn enum_for(cx: Cx, fx: proto.FieldExtra) -> Option[proto.EnumType] {
+    if fx.enum_type.len() == 0 { return None }
+    cx.ex.find_enum(fx.enum_type)
+}
+
+// ---- writing a message ----
+
+fn put_scalar(cx: Cx, inout out: List[u8], kind: i32, fx: proto.FieldExtra, v: serialization.Value, path: List[u8]) -> Result[(), serialization.Error] {
+    if kind == proto.ENUM {
+        let n = match i64_of(v) {
+            Some(x) => x
+            None => { return Err(bad(path, "expected an enum number")) }
+        }
+        if bytes.eq(fx.enum_type, NULL_VALUE.bytes()) {
+            put(inout out, "null")
+            return Ok(())
+        }
+        if !cx.opt.enum_numbers && n >= -2147483648 && n <= 2147483647 {
+            match enum_for(cx, fx) {
+                Some(e) => {
+                    match e.name_of(n as i32) {
+                        Some(name) => {
+                            put_string(inout out, name)
+                            return Ok(())
+                        }
+                        None => {}
+                    }
+                }
+                None => {}
+            }
+        }
+        out.extend(bytes.from_i64(n))
+        return Ok(())
+    }
+    if kind == proto.INT32 || kind == proto.SINT32 || kind == proto.SFIXED32 || kind == proto.INT64 || kind == proto.SINT64 || kind == proto.SFIXED64 {
+        let n = match i64_of(v) {
+            Some(x) => x
+            None => { return Err(bad(path, "expected an integer")) }
+        }
+        if kind == proto.INT32 || kind == proto.SINT32 || kind == proto.SFIXED32 {
+            out.extend(bytes.from_i64(n))
+        } else {
+            out.push(34)
+            out.extend(bytes.from_i64(n))
+            out.push(34)
+        }
+        return Ok(())
+    }
+    if kind == proto.UINT32 || kind == proto.FIXED32 || kind == proto.UINT64 || kind == proto.FIXED64 {
+        let u = match u64_of(v) {
+            Some(x) => x
+            None => { return Err(bad(path, "expected a non-negative integer")) }
+        }
+        if kind == proto.UINT32 || kind == proto.FIXED32 {
+            out.extend(bytes.from_u64(u))
+        } else {
+            out.push(34)
+            out.extend(bytes.from_u64(u))
+            out.push(34)
+        }
+        return Ok(())
+    }
+    if kind == proto.BOOL {
+        match v {
+            serialization.VBool(b) => { if b { put(inout out, "true") } else { put(inout out, "false") } }
+            serialization.VNull => { put(inout out, "false") }
+            _ => { return Err(bad(path, "expected a boolean")) }
+        }
+        return Ok(())
+    }
+    if kind == proto.DOUBLE || kind == proto.FLOAT {
+        match v {
+            serialization.VFloat(f) => { put_float(inout out, kind, f) }
+            serialization.VInt(n) => { put_float(inout out, kind, n as f64) }
+            serialization.VUint(u) => { put_float(inout out, kind, u as f64) }
+            serialization.VNull => { put(inout out, "0") }
+            _ => { return Err(bad(path, "expected a number")) }
+        }
+        return Ok(())
+    }
+    if kind == proto.STRING {
+        match v {
+            serialization.VStr(s) => { put_string(inout out, s) }
+            serialization.VNull => { put(inout out, "\"\"") }
+            _ => { return Err(bad(path, "expected a string")) }
+        }
+        return Ok(())
+    }
+    if kind == proto.BYTES {
+        match v {
+            serialization.VBytes(s) => {
+                out.push(34)
+                out.extend(encoding.base64(s).bytes())
+                out.push(34)
+            }
+            serialization.VNull => { put(inout out, "\"\"") }
+            _ => { return Err(bad(path, "expected bytes")) }
+        }
+        return Ok(())
+    }
+    Err(bad(path, "a field of this kind has no JSON form"))
+}
+
+/// One value of a field (an element, a map's value, a singular field): a message or a scalar.
+fn put_one(cx: Cx, inout out: List[u8], kind: i32, msg: List[u8], fx: proto.FieldExtra, v: serialization.Value, depth: usize, path: List[u8]) -> Result[(), serialization.Error] {
+    if kind == proto.MESSAGE || kind == proto.GROUP { return put_message(cx, inout out, msg, v, depth + 1, path) }
+    put_scalar(cx, inout out, kind, fx, v, path)
+}
+
+fn put_key(inout out: List[u8], inout first: bool, key: List[u8]) {
+    if !first { out.push(44) }
+    first = false
+    put_string(inout out, key)
+    out.push(58)
+}
+
+/// The members of an ordinary message (without the braces).
+fn put_fields(cx: Cx, inout out: List[u8], inout first: bool, m: proto.Message, es: List[serialization.Entry], depth: usize, path: List[u8]) -> Result[(), serialization.Error] {
+    for f in m.fields {
+        let fpath = serialization.path_field(path, f.name)
+        let v = entry_of(es, f.name)
+        let fx = cx.ex.field(m.name, f.num)
+        if f.shape == 2 {
+            let items = match v {
+                serialization.VMap(x) => x
+                serialization.VNull => List.new()
+                _ => { return Err(bad(fpath, "expected a map")) }
+            }
+            if items.len() == 0 && !cx.opt.emit_defaults { continue }
+            put_key(inout out, inout first, json_key(cx, f, fx, false))
+            out.push(123)
+            let mut f1 = true
+            for e in items {
+                put_key(inout out, inout f1, e.key)
+                put_one(cx, inout out, f.val_kind, f.msg, fx, e.value, depth, serialization.path_field(fpath, e.key))?
+            }
+            out.push(125)
+        } else if f.shape == 1 {
+            let items = match v {
+                serialization.VList(x) => x
+                serialization.VNull => List.new()
+                _ => { return Err(bad(fpath, "expected a list")) }
+            }
+            if items.len() == 0 && !cx.opt.emit_defaults { continue }
+            put_key(inout out, inout first, json_key(cx, f, fx, false))
+            out.push(91)
+            let mut i: usize = 0
+            for x in items {
+                if i > 0 { out.push(44) }
+                put_one(cx, inout out, f.kind, f.msg, fx, x, depth, serialization.path_index(fpath, i))?
+                i += 1
+            }
+            out.push(93)
+        } else if f.kind == proto.MESSAGE || f.kind == proto.GROUP {
+            match v {
+                serialization.VNull => {}
+                _ => {
+                    put_key(inout out, inout first, json_key(cx, f, fx, false))
+                    put_message(cx, inout out, f.msg, v, depth + 1, fpath)?
+                }
+            }
+        } else {
+            let absent = match v {
+                serialization.VNull => true
+                _ => false
+            }
+            let mut skip = false
+            if f.presence {
+                skip = absent
+            } else if !fx.required && !cx.opt.emit_defaults {
+                // what a reader fills in is not written: the zero, or the declared default
+                skip = match fx.default_value {
+                    serialization.VNull => is_zero(v)
+                    _ => same(v, fx.default_value)
+                }
+            }
+            if !skip {
+                put_key(inout out, inout first, json_key(cx, f, fx, false))
+                put_scalar(cx, inout out, f.kind, fx, v, fpath)?
+            }
+        }
+    }
+    for o in m.oneofs {
+        let opath = serialization.path_field(path, o.name)
+        match entry_of(es, o.name) {
+            serialization.VMap(one) => {
+                if one.len() == 1 {
+                    let vname = one[0].key
+                    let payload = match serialization.member(one[0].value, "value") {
+                        Some(x) => x
+                        None => serialization.VNull
+                    }
+                    let mut found = false
+                    for f in o.variants {
+                        if bytes.eq(f.name, vname) {
+                            found = true
+                            let fx = cx.ex.field(m.name, f.num)
+                            put_key(inout out, inout first, json_key(cx, f, fx, true))
+                            put_one(cx, inout out, f.kind, f.msg, fx, payload, depth, serialization.path_field(opath, vname))?
+                        }
+                    }
+                    if !found { return Err(bad(opath, "not a member of the oneof")) }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn put_message(cx: Cx, inout out: List[u8], name: List[u8], v: serialization.Value, depth: usize, path: List[u8]) -> Result[(), serialization.Error] {
+    if depth > cx.opt.max_depth { return Err(bad(path, "messages are nested too deeply")) }
+    let m = find_msg(cx, name, path)?
+    let es = entries_of(v, path)?
+    let sp = special(name)
+    if sp == 0 {
+        out.push(123)
+        let mut first = true
+        put_fields(cx, inout out, inout first, m, es, depth, path)?
+        out.push(125)
+        return Ok(())
+    }
+    if sp == 1 || sp == 2 {
+        let secs = i64_of(entry_of(es, need_field(m, 1, path)?.name))
+        let nanos = i64_of(entry_of(es, need_field(m, 2, path)?.name))
+        let t = if sp == 1 { format_timestamp(secs.unwrap_or(0), nanos.unwrap_or(0)) } else { format_duration(secs.unwrap_or(0), nanos.unwrap_or(0)) }
+        match t {
+            Some(x) => {
+                out.push(34)
+                out.extend(x)
+                out.push(34)
+                return Ok(())
+            }
+            None => { return Err(bad(path, if sp == 1 { "a Timestamp out of range" } else { "a Duration out of range" })) }
+        }
+    }
+    if sp == 3 {
+        let paths = match entry_of(es, need_field(m, 1, path)?.name) {
+            serialization.VList(x) => x
+            _ => List.new()
+        }
+        let mut t: List[u8] = List.new()
+        let mut i = 0
+        for p in paths {
+            if i > 0 { t.push(44) }
+            i += 1
+            let s = match p {
+                serialization.VStr(x) => x
+                _ => { return Err(bad(path, "expected a path")) }
+            }
+            // snake_case to lowerCamelCase, when that reads back as the same path
+            if !is_field_path(s) { return Err(bad(path, "a FieldMask path that is not field names with dots between them")) }
+            let mut k: usize = 0
+            while k < s.len() {
+                let c = s[k]
+                if c >= 65 && c <= 90 { return Err(bad(path, "a FieldMask path that JSON cannot hold")) }
+                if c == 95 {
+                    if k + 1 >= s.len() || s[k + 1] < 97 || s[k + 1] > 122 { return Err(bad(path, "a FieldMask path that JSON cannot hold")) }
+                    t.push(s[k + 1] - 32)
+                    k += 2
+                } else {
+                    t.push(c)
+                    k += 1
+                }
+            }
+        }
+        put_string(inout out, t)
+        return Ok(())
+    }
+    if sp == 4 {
+        let f = need_field(m, 1, path)?
+        return put_scalar(cx, inout out, f.kind, cx.ex.field(m.name, 1), entry_of(es, f.name), path)
+    }
+    if sp == 5 {
+        let f = need_field(m, 1, path)?
+        let items = match entry_of(es, f.name) {
+            serialization.VMap(x) => x
+            _ => List.new()
+        }
+        out.push(123)
+        let mut first = true
+        for e in items {
+            put_key(inout out, inout first, e.key)
+            put_message(cx, inout out, f.msg, e.value, depth + 1, serialization.path_field(path, e.key))?
+        }
+        out.push(125)
+        return Ok(())
+    }
+    if sp == 7 {
+        let f = need_field(m, 1, path)?
+        let items = match entry_of(es, f.name) {
+            serialization.VList(x) => x
+            _ => List.new()
+        }
+        out.push(91)
+        let mut i: usize = 0
+        for x in items {
+            if i > 0 { out.push(44) }
+            put_message(cx, inout out, f.msg, x, depth + 1, serialization.path_index(path, i))?
+            i += 1
+        }
+        out.push(93)
+        return Ok(())
+    }
+    if sp == 6 {
+        if m.oneofs.len() != 1 { return Err(bad(path, "the registry's google.protobuf.Value is not the well-known type")) }
+        let o = m.oneofs[0].copy()
+        match entry_of(es, o.name) {
+            serialization.VMap(one) => {
+                if one.len() == 1 {
+                    let payload = match serialization.member(one[0].value, "value") {
+                        Some(x) => x
+                        None => serialization.VNull
+                    }
+                    for f in o.variants {
+                        if bytes.eq(f.name, one[0].key) {
+                            if f.num == 1 {
+                                put(inout out, "null")
+                                return Ok(())
+                            }
+                            if f.num == 2 {
+                                match payload {
+                                    serialization.VFloat(x) => { if is_nan(x) || is_inf(x) { return Err(bad(path, "a google.protobuf.Value cannot hold NaN or an infinity in JSON")) } }
+                                    _ => {}
+                                }
+                            }
+                            return put_one(cx, inout out, f.kind, f.msg, proto.FieldExtra(List.new(), List.new(), List.new(), false, serialization.VNull), payload, depth, path)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        return Err(bad(path, "a google.protobuf.Value that holds nothing has no JSON form"))
+    }
+    // Any
+    let url = match entry_of(es, need_field(m, 1, path)?.name) {
+        serialization.VStr(x) => x
+        _ => List.new()
+    }
+    let data = match entry_of(es, need_field(m, 2, path)?.name) {
+        serialization.VBytes(x) => x
+        _ => List.new()
+    }
+    if url.len() == 0 && data.len() == 0 {
+        put(inout out, r"{}")
+        return Ok(())
+    }
+    let inner_name = type_of_url(url)
+    let inner = find_msg(cx, inner_name, path)?
+    let iv = match proto.decode_value_ex(cx.reg, cx.ex, proto.text_of(inner_name), data) {
+        Ok(x) => x
+        Err(e) => { return Err(bad_s(path, cat("the message in the Any does not decode: ", serialization.error_text(e)))) }
+    }
+    put(inout out, "{{\"@type\":")
+    put_string(inout out, url)
+    if special(inner_name) != 0 {
+        put(inout out, ",\"value\":")
+        put_message(cx, inout out, inner_name, iv, depth + 1, path)?
+    } else {
+        let mut first = false
+        put_fields(cx, inout out, inout first, inner, entries_of(iv, path)?, depth + 1, path)?
+    }
+    out.push(125)
+    Ok(())
+}
+
+/// Whether `s` is identifiers with dots between them (`a.b_c.d2`).
+fn is_field_path(s: List[u8]) -> bool {
+    let mut start = true
+    for c in s {
+        if c == 46 {
+            if start { return false }
+            start = true
+        } else {
+            let letter = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95
+            if !(letter || (!start && c >= 48 && c <= 57)) { return false }
+            start = false
+        }
+    }
+    !start
+}
+
+fn cat(a: str, b: List[u8]) -> String {
+    let mut s = String.from(a)
+    s.append(proto.text_of(b))
+    s
+}
+
+/// The message name in a type URL: what follows its last `/`.
+fn type_of_url(url: List[u8]) -> List[u8] {
+    match bytes.rfind_byte(url, 47) {
+        Some(i) => url.slice(i + 1, url.len())
+        None => url
+    }
+}
+
+// ---- reading a message ----
+
+/// A scalar of `kind` from JSON. `Ok(None)`: an enum name that is no value, skipped under `ignore_unknown`.
+fn scalar_from(cx: Cx, kind: i32, fx: proto.FieldExtra, j: J, path: List[u8]) -> Result[Option[serialization.Value], serialization.Error] {
+    if kind == proto.ENUM {
+        match j {
+            JStr(name) => {
+                match enum_for(cx, fx) {
+                    Some(e) => {
+                        match e.number_of(name) {
+                            Some(n) => { return Ok(Some(serialization.VInt(n as i64))) }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+                if cx.opt.ignore_unknown { return Ok(None) }
+                return Err(bad_s(path, cat("not a value of the enum: ", name)))
+            }
+            JNum(t) => { return Ok(Some(int_from_text(proto.INT32, t, path)?)) }
+            JNull => {
+                if bytes.eq(fx.enum_type, NULL_VALUE.bytes()) { return Ok(Some(serialization.VInt(0))) }
+                return Err(bad(path, "expected an enum value"))
+            }
+            _ => { return Err(bad(path, "expected an enum value")) }
+        }
+    }
+    if kind == proto.BOOL {
+        match j {
+            JBool(b) => { return Ok(Some(serialization.VBool(b))) }
+            _ => { return Err(bad(path, "expected true or false")) }
+        }
+    }
+    if kind == proto.STRING {
+        match j {
+            JStr(s) => { return Ok(Some(serialization.VStr(s))) }
+            _ => { return Err(bad(path, "expected a string")) }
+        }
+    }
+    if kind == proto.BYTES {
+        match j {
+            JStr(s) => {
+                match unbase64(s) {
+                    Some(b) => { return Ok(Some(serialization.VBytes(b))) }
+                    None => { return Err(bad(path, "expected base64")) }
+                }
+            }
+            _ => { return Err(bad(path, "expected base64 in a string")) }
+        }
+    }
+    if kind == proto.DOUBLE || kind == proto.FLOAT { return Ok(Some(float_from(kind, j, path)?)) }
+    Ok(Some(int_from(kind, j, path)?))
+}
+
+fn is_null(j: J) -> bool {
+    match j {
+        JNull => true
+        _ => false
+    }
+}
+
+/// Whether `null` is a value of this field, not its absence: a `google.protobuf.Value`, or a `NullValue`.
+fn takes_null(kind: i32, msg: List[u8], fx: proto.FieldExtra) -> bool {
+    if kind == proto.MESSAGE { return special(msg) == 6 }
+    kind == proto.ENUM && bytes.eq(fx.enum_type, NULL_VALUE.bytes())
+}
+
+fn one_from(cx: Cx, kind: i32, msg: List[u8], fx: proto.FieldExtra, j: J, depth: usize, path: List[u8]) -> Result[Option[serialization.Value], serialization.Error] {
+    if kind == proto.MESSAGE || kind == proto.GROUP { return Ok(Some(message_from(cx, msg, j, depth + 1, path)?)) }
+    scalar_from(cx, kind, fx, j, path)
+}
+
+/// A map key (JSON has only strings) as the text the registry's values use.
+fn key_from(kind: i32, k: List[u8], path: List[u8]) -> Result[List[u8], serialization.Error] {
+    if kind == proto.STRING { return Ok(k) }
+    if kind == proto.BOOL {
+        if bytes.eq(k, "true".bytes()) || bytes.eq(k, "false".bytes()) { return Ok(k) }
+        return Err(bad(path, "a bool map key is true or false"))
+    }
+    if !is_number(k) { return Err(bad(path, "a map key that is not an integer")) }
+    match int_from_text(kind, k, path)? {
+        serialization.VInt(n) => Ok(bytes.from_i64(n))
+        serialization.VUint(u) => Ok(bytes.from_u64(u))
+        _ => Err(bad(path, "a map key that is not an integer"))
+    }
+}
+
+fn wrap_member(oneof: List[u8], variant: List[u8], payload: serialization.Value) -> serialization.Entry {
+    let mut inner: List[serialization.Entry] = List.new()
+    inner.push(serialization.Entry("value".bytes(), payload))
+    let mut one: List[serialization.Entry] = List.new()
+    one.push(serialization.Entry(variant, serialization.VMap(inner)))
+    serialization.Entry(oneof, serialization.VMap(one))
+}
+
+/// The fields of an ordinary message from the members of a JSON object (`skip`: a key that is not a field of it, the
+/// `@type` of an Any).
+fn fields_from(cx: Cx, m: proto.Message, members: List[Member], skip: str, depth: usize, path: List[u8]) -> Result[serialization.Value, serialization.Error] {
+    let nf = m.fields.len()
+    let mut vals: List[serialization.Value] = List.new()
+    let mut seen: List[bool] = List.new()
+    let mut fxs: List[proto.FieldExtra] = List.new()
+    for f in m.fields {
+        vals.push(serialization.VNull)
+        seen.push(false)
+        fxs.push(cx.ex.field(m.name, f.num))
+    }
+    let mut o_var: List[i64] = List.new()
+    let mut o_val: List[serialization.Value] = List.new()
+    for o in m.oneofs {
+        o_var.push(-1)
+        o_val.push(serialization.VNull)
+    }
+    let none = proto.FieldExtra(List.new(), List.new(), List.new(), false, serialization.VNull)
+    for mem in members {
+        if skip.len() > 0 && bytes.eq(mem.key, skip.bytes()) { continue }
+        let mut fi: i64 = -1
+        for i in 0..nf {
+            let f = m.fields[i].copy()
+            if bytes.eq(mem.key, f.name) || bytes.eq(mem.key, proto_key(f, fxs[i], false)) || bytes.eq(mem.key, json_key(cx, f, fxs[i], false)) || (fxs[i].json_name.len() > 0 && bytes.eq(mem.key, fxs[i].json_name)) || (fxs[i].json_name.len() == 0 && bytes.eq(mem.key, proto.json_name(f.name))) { fi = i as i64 }
+        }
+        let mut oi: i64 = -1
+        let mut oj: i64 = -1
+        if fi < 0 {
+            for k in 0..m.oneofs.len() {
+                for j in 0..m.oneofs[k].variants.len() {
+                    let f = m.oneofs[k].variants[j].copy()
+                    let fx = cx.ex.field(m.name, f.num)
+                    let mut jk = cx.opt.copy()
+                    jk.proto_names = false
+                    if bytes.eq(mem.key, f.name) || bytes.eq(mem.key, proto_key(f, fx, true)) || bytes.eq(mem.key, json_key(Cx(cx.reg, cx.ex, jk), f, fx, true)) {
+                        oi = k as i64
+                        oj = j as i64
+                    }
+                }
+            }
+        }
+        let kpath = serialization.path_field(path, mem.key)
+        if fi >= 0 {
+            let idx = fi as usize
+            let f = m.fields[idx].copy()
+            let fx = fxs[idx].copy()
+            if seen[idx] { return Err(bad(kpath, "the field is there twice")) }
+            seen[idx] = true
+            if f.shape == 2 {
+                let ms = match mem.val {
+                    JObj(x) => x
+                    JNull => { continue }
+                    _ => { return Err(bad(kpath, "expected an object for a map")) }
+                }
+                let mut es: List[serialization.Entry] = List.new()
+                for e in ms {
+                    let epath = serialization.path_field(kpath, e.key)
+                    let k = key_from(f.key_kind, e.key, epath)?
+                    for prev in es {
+                        if bytes.eq(prev.key, k) { return Err(bad(epath, "the key is there twice")) }
+                    }
+                    if is_null(e.val) && !takes_null(f.val_kind, f.msg, fx) { return Err(bad(epath, "null is not a map value")) }
+                    match one_from(cx, f.val_kind, f.msg, fx, e.val, depth, epath)? {
+                        Some(v) => { es.push(serialization.Entry(k, v)) }
+                        None => {}
+                    }
+                }
+                vals[idx] = serialization.VMap(es)
+            } else if f.shape == 1 {
+                let xs = match mem.val {
+                    JArr(x) => x
+                    JNull => { continue }
+                    _ => { return Err(bad(kpath, "expected an array for a repeated field")) }
+                }
+                let mut items: List[serialization.Value] = List.new()
+                let mut i: usize = 0
+                for x in xs {
+                    let ipath = serialization.path_index(kpath, i)
+                    i += 1
+                    if is_null(x) && !takes_null(f.kind, f.msg, fx) { return Err(bad(ipath, "null is not an element of a repeated field")) }
+                    match one_from(cx, f.kind, f.msg, fx, x, depth, ipath)? {
+                        Some(v) => { items.push(v) }
+                        None => {}
+                    }
+                }
+                vals[idx] = serialization.VList(items)
+            } else {
+                if is_null(mem.val) && !takes_null(f.kind, f.msg, fx) { continue }
+                match one_from(cx, f.kind, f.msg, fx, mem.val, depth, kpath)? {
+                    Some(v) => { vals[idx] = v }
+                    None => {}
+                }
+            }
+        } else if oi >= 0 {
+            let k = oi as usize
+            let f = m.oneofs[k].variants[oj as usize].copy()
+            let fx = cx.ex.field(m.name, f.num)
+            if is_null(mem.val) && !takes_null(f.kind, f.msg, fx) { continue }
+            if o_var[k] >= 0 { return Err(bad(kpath, "two members of one oneof")) }
+            match one_from(cx, f.kind, f.msg, fx, mem.val, depth, kpath)? {
+                Some(v) => {
+                    o_var[k] = oj
+                    o_val[k] = v
+                }
+                None => {}
+            }
+        } else if !cx.opt.ignore_unknown {
+            return Err(bad_s(path, cat("no field called ", mem.key)))
+        }
+    }
+    // the record, as the wire decoder gives it: every field, absent ones with what a reader fills in
+    let mut es: List[serialization.Entry] = List.new()
+    for i in 0..nf {
+        let f = m.fields[i].copy()
+        let mut v = vals[i].copy()
+        let absent = match v {
+            serialization.VNull => true
+            _ => false
+        }
+        if absent {
+            if fxs[i].required { return Err(bad(serialization.path_field(path, f.name), "a required field is missing")) }
+            if f.shape == 2 {
+                v = serialization.VMap(List.new())
+            } else if f.shape == 1 {
+                v = serialization.VList(List.new())
+            } else if !f.presence {
+                v = match fxs[i].default_value {
+                    serialization.VNull => zero_of(f.kind)
+                    _ => fxs[i].default_value
+                }
+            }
+        }
+        es.push(serialization.Entry(f.name.copy(), v))
+    }
+    for k in 0..m.oneofs.len() {
+        let o = m.oneofs[k].copy()
+        if o_var[k] < 0 {
+            es.push(serialization.Entry(o.name.copy(), serialization.VNull))
+        } else {
+            es.push(wrap_member(o.name.copy(), o.variants[o_var[k] as usize].name, o_val[k].copy()))
+        }
+    }
+    Ok(serialization.VMap(es))
+}
+
+fn two(a: List[u8], av: serialization.Value, b: List[u8], bv: serialization.Value) -> serialization.Value {
+    let mut es: List[serialization.Entry] = List.new()
+    es.push(serialization.Entry(a, av))
+    es.push(serialization.Entry(b, bv))
+    serialization.VMap(es)
+}
+
+fn single(a: List[u8], av: serialization.Value) -> serialization.Value {
+    let mut es: List[serialization.Entry] = List.new()
+    es.push(serialization.Entry(a, av))
+    serialization.VMap(es)
+}
+
+fn message_from(cx: Cx, name: List[u8], j: J, depth: usize, path: List[u8]) -> Result[serialization.Value, serialization.Error] {
+    if depth > cx.opt.max_depth { return Err(bad(path, "messages are nested too deeply")) }
+    let m = find_msg(cx, name, path)?
+    let sp = special(name)
+    if sp == 0 {
+        match j {
+            JObj(ms) => { return fields_from(cx, m, ms, "", depth, path) }
+            _ => { return Err(bad(path, "expected an object for a message")) }
+        }
+    }
+    if sp == 1 || sp == 2 {
+        let s = match j {
+            JStr(x) => x
+            _ => { return Err(bad(path, if sp == 1 { "expected a Timestamp (an RFC 3339 string)" } else { "expected a Duration (a string such as \"1.5s\")" })) }
+        }
+        let r = if sp == 1 { parse_timestamp(s) } else { parse_duration(s) }
+        match r {
+            Some(x) => {
+                let (secs, nanos) = x
+                return Ok(two(need_field(m, 1, path)?.name, serialization.VInt(secs), need_field(m, 2, path)?.name, serialization.VInt(nanos)))
+            }
+            None => { return Err(bad(path, if sp == 1 { "not a Timestamp (RFC 3339, years 0001 to 9999)" } else { "not a Duration (seconds with up to 9 fraction digits and `s`)" })) }
+        }
+    }
+    if sp == 3 {
+        let s = match j {
+            JStr(x) => x
+            _ => { return Err(bad(path, "expected a FieldMask (a string)")) }
+        }
+        let mut paths: List[serialization.Value] = List.new()
+        if s.len() > 0 {
+            for part in bytes.split(s, 44) {
+                if !is_field_path(part) { return Err(bad(path, "a FieldMask path that is not field names with dots between them")) }
+                let mut p: List[u8] = List.new()
+                for c in part {
+                    if c == 95 { return Err(bad(path, "a FieldMask path in JSON is lowerCamelCase")) }
+                    if c >= 65 && c <= 90 {
+                        p.push(95)
+                        p.push(c + 32)
+                    } else {
+                        p.push(c)
+                    }
+                }
+                paths.push(serialization.VStr(p))
+            }
+        }
+        return Ok(single(need_field(m, 1, path)?.name, serialization.VList(paths)))
+    }
+    if sp == 4 {
+        let f = need_field(m, 1, path)?
+        match scalar_from(cx, f.kind, cx.ex.field(m.name, 1), j, path)? {
+            Some(v) => { return Ok(single(f.name, v)) }
+            None => { return Ok(single(f.name, zero_of(f.kind))) }
+        }
+    }
+    if sp == 5 {
+        let f = need_field(m, 1, path)?
+        let ms = match j {
+            JObj(x) => x
+            _ => { return Err(bad(path, "expected an object for a Struct")) }
+        }
+        let mut es: List[serialization.Entry] = List.new()
+        for e in ms { es.push(serialization.Entry(e.key, message_from(cx, f.msg, e.val, depth + 1, serialization.path_field(path, e.key))?)) }
+        return Ok(single(f.name, serialization.VMap(es)))
+    }
+    if sp == 7 {
+        let f = need_field(m, 1, path)?
+        let xs = match j {
+            JArr(x) => x
+            _ => { return Err(bad(path, "expected an array for a ListValue")) }
+        }
+        let mut items: List[serialization.Value] = List.new()
+        let mut i: usize = 0
+        for x in xs {
+            items.push(message_from(cx, f.msg, x, depth + 1, serialization.path_index(path, i))?)
+            i += 1
+        }
+        return Ok(single(f.name, serialization.VList(items)))
+    }
+    if sp == 6 {
+        if m.oneofs.len() != 1 { return Err(bad(path, "the registry's google.protobuf.Value is not the well-known type")) }
+        let o = m.oneofs[0].copy()
+        let num: u32 = match j {
+            JNull => 1
+            JNum(t) => 2
+            JStr(s) => 3
+            JBool(b) => 4
+            JObj(ms) => 5
+            JArr(xs) => 6
+        }
+        for f in o.variants {
+            if f.num == num {
+                let payload = match j {
+                    JNull => serialization.VInt(0)
+                    JNum(t) => float_from(proto.DOUBLE, j, path)?
+                    JStr(s) => serialization.VStr(s)
+                    JBool(b) => serialization.VBool(b)
+                    _ => message_from(cx, f.msg, j, depth + 1, path)?
+                }
+                let mut es: List[serialization.Entry] = List.new()
+                es.push(wrap_member(o.name, f.name, payload))
+                return Ok(serialization.VMap(es))
+            }
+        }
+        return Err(bad(path, "the registry's google.protobuf.Value is not the well-known type"))
+    }
+    // Any
+    let uf = need_field(m, 1, path)?
+    let vf = need_field(m, 2, path)?
+    let ms = match j {
+        JObj(x) => x
+        _ => { return Err(bad(path, "expected an object for an Any")) }
+    }
+    if ms.len() == 0 { return Ok(two(uf.name, serialization.VStr(List.new()), vf.name, serialization.VBytes(List.new()))) }
+    let mut url: List[u8] = List.new()
+    let mut have = false
+    for e in ms {
+        if bytes.eq(e.key, "@type".bytes()) {
+            match e.val {
+                JStr(s) => {
+                    url = s
+                    have = true
+                }
+                _ => { return Err(bad(path, "the @type of an Any is a string")) }
+            }
+        }
+    }
+    if !have || url.len() == 0 { return Err(bad(path, "an Any without @type")) }
+    let inner_name = type_of_url(url)
+    let inner = find_msg(cx, inner_name, path)?
+    let mut iv: serialization.Value = serialization.VNull
+    if special(inner_name) != 0 {
+        let mut got = false
+        for e in ms {
+            if bytes.eq(e.key, "value".bytes()) {
+                iv = message_from(cx, inner_name, e.val, depth + 1, serialization.path_field(path, e.key))?
+                got = true
+            } else if !bytes.eq(e.key, "@type".bytes()) && !cx.opt.ignore_unknown {
+                return Err(bad_s(path, cat("no field called ", e.key)))
+            }
+        }
+        if !got { return Err(bad(path, "an Any of a well-known type has its JSON in \"value\"")) }
+    } else {
+        iv = fields_from(cx, inner, ms, "@type", depth + 1, path)?
+    }
+    let data = match proto.encode_value_ex(cx.reg, cx.ex, proto.text_of(inner_name), iv) {
+        Ok(x) => x
+        Err(e) => { return Err(bad_s(path, cat("the message for the Any does not encode: ", serialization.error_text(e)))) }
+    }
+    Ok(two(uf.name, serialization.VStr(url), vf.name, serialization.VBytes(data)))
+}
+
+// ---- the calls ----
+
+/// A `serialization.Value` (a record: what `proto.decode_value` or `serialization.to_value` gives for the message
+/// `msg`) as ProtoJSON.
+pub fn encode_value[N: strings.Text](reg: proto.Registry, ex: proto.Extra, msg: N, v: serialization.Value, opt: Options) -> Result[List[u8], serialization.Error] {
+    let mut out: List[u8] = List.new()
+    put_message(Cx(reg, ex, opt), inout out, msg.text().bytes(), v, 0, List.new())?
+    Ok(out)
+}
+
+/// The ProtoJSON text `json` as the `serialization.Value` of the message `msg` (what `proto.encode_value` and
+/// `serialization.from_value` take).
+pub fn decode_value[N: strings.Text](reg: proto.Registry, ex: proto.Extra, msg: N, json: List[u8], opt: Options) -> Result[serialization.Value, serialization.Error] {
+    let j = match read_json(json, opt.max_depth) {
+        Ok(x) => x
+        Err(e) => { return Err(serialization.error(e)) }
+    }
+    message_from(Cx(reg, ex, opt), msg.text().bytes(), j, 0, List.new())
+}
+
+/// `x` (a generated message, or any `Serialize` record shaped as the message `msg`) as ProtoJSON.
+pub fn encode[T: serialization.Serialize, N: strings.Text](reg: proto.Registry, ex: proto.Extra, msg: N, x: T) -> Result[List[u8], serialization.Error] {
+    encode_value(reg, ex, msg, serialization.to_value(x)?, options())
+}
+
+pub fn encode_with[T: serialization.Serialize, N: strings.Text](reg: proto.Registry, ex: proto.Extra, msg: N, x: T, opt: Options) -> Result[List[u8], serialization.Error] {
+    encode_value(reg, ex, msg, serialization.to_value(x)?, opt)
+}
+
+/// The message `msg` in the ProtoJSON text `json`, as a value of type T.
+pub fn decode[T: serialization.Deserialize, N: strings.Text](reg: proto.Registry, ex: proto.Extra, msg: N, json: List[u8]) -> Result[T, serialization.Error] {
+    serialization.from_value(decode_value(reg, ex, msg, json, options())?)
+}
+
+pub fn decode_with[T: serialization.Deserialize, N: strings.Text](reg: proto.Registry, ex: proto.Extra, msg: N, json: List[u8], opt: Options) -> Result[T, serialization.Error] {
+    serialization.from_value(decode_value(reg, ex, msg, json, opt)?)
+}
+
+/// `x`, a record that derives `Schema`, as the ProtoJSON of its own message; `reg` is `proto.schema[T]()` or holds
+/// it. Without an `Extra`: enum fields are numbers (`encode` takes one).
+pub fn marshal[T: proto.Schema + serialization.Serialize](reg: proto.Registry, x: T) -> Result[List[u8], serialization.Error] {
+    encode(reg, proto.extra(), proto.name_of[T](), x)
+}
+
+/// The message of `T` in the ProtoJSON text `json`.
+pub fn unmarshal[T: proto.Schema + serialization.Deserialize](reg: proto.Registry, json: List[u8]) -> Result[T, serialization.Error] {
+    decode(reg, proto.extra(), proto.name_of[T](), json)
+}
+
+/// The wire form `wire` of the message `msg` as ProtoJSON (unknown fields are not in it).
+pub fn from_wire[N: strings.Text](reg: proto.Registry, ex: proto.Extra, msg: N, wire: List[u8], opt: Options) -> Result[List[u8], serialization.Error] {
+    let name = msg.text()
+    encode_value(reg, ex, name.copy(), proto.decode_value_ex(reg, ex, name, wire)?, opt)
+}
+
+/// The ProtoJSON text `json` of the message `msg` as its wire form.
+pub fn to_wire[N: strings.Text](reg: proto.Registry, ex: proto.Extra, msg: N, json: List[u8], opt: Options) -> Result[List[u8], serialization.Error] {
+    let name = msg.text()
+    proto.encode_value_ex(reg, ex, name.copy(), decode_value(reg, ex, name, json, opt)?)
+}

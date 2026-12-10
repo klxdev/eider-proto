@@ -1,0 +1,129 @@
+//! What the conformance testee does with one request (examples/conformance/testee.ei is the program around it,
+//! examples/conformance/tests/replay_test.ei replays the official runner's requests through it): the test messages
+//! `protobuf_test_messages.proto3.TestAllTypesProto3` and `protobuf_test_messages.proto2.TestAllTypesProto2`, with
+//! their schema read from the descriptors (proto/reflect; tests/conformance/*.desc.hex, extracted from protobuf-go),
+//! in the binary format (`proto.decode_value_ex`, `encode_value_ex`) and in ProtoJSON (proto/protojson). Requests for
+//! anything else (the editions messages, text format, JSPB) are answered with `skipped`.
+
+import std.bytes
+import std.encoding
+import std.serialization
+import std.utf8
+import proto
+import proto.protojson
+import proto.reflect
+
+const DESC3: str = comptime embed("../../tests/conformance/test_messages_proto3.desc.hex")
+const DESC2: str = comptime embed("../../tests/conformance/test_messages_proto2.desc.hex")
+
+fn unhex(t: str) -> List[u8] {
+    let mut h: List[u8] = List.new()
+    for c in t.bytes() {
+        if c > 32 { h.push(c) }
+    }
+    encoding.unhex(h).unwrap()
+}
+
+/// conformance.proto's request, as far as it is read here.
+pub fn request_registry() -> proto.Registry {
+    let mut r = proto.registry()
+    r.add(proto.message("conformance.ConformanceRequest")
+        .oneof("payload", List[proto.member(1, "protobuf_payload", proto.BYTES, ""), proto.member(2, "json_payload", proto.BYTES, ""),
+            proto.member(7, "jspb_payload", proto.BYTES, ""), proto.member(8, "text_payload", proto.BYTES, "")])
+        .field(3, "requested_output_format", proto.ENUM).field(4, "message_type", proto.STRING)
+        .field(5, "test_category", proto.ENUM).field(9, "print_unknown_fields", proto.BOOL))
+    r
+}
+
+/// A response with the one field `num` (a string or bytes).
+fn response(num: u32, data: List[u8]) -> List[u8] {
+    let mut out: List[u8] = List.new()
+    proto.put_tag(inout out, num, proto.WT_LEN)
+    proto.put_varint(inout out, data.len() as u64)
+    out.extend(data)
+    out
+}
+
+const PARSE_ERROR: u32 = 1
+const SERIALIZE_ERROR: u32 = 6
+const PROTOBUF_PAYLOAD: u32 = 3
+const JSON_PAYLOAD: u32 = 4
+const SKIPPED: u32 = 5
+
+/// The ConformanceResponse (serialized) to the serialized ConformanceRequest `req`.
+pub fn answer(creg: proto.Registry, s: reflect.Loaded, req: List[u8]) -> List[u8] {
+    let r = match proto.decode_value(creg, "conformance.ConformanceRequest", req) {
+        Ok(x) => x
+        Err(e) => { return response(PARSE_ERROR, serialization.error_text(e)) }
+    }
+    let mtype = match serialization.member(r, "message_type") {
+        Some(serialization.VStr(x)) => x
+        _ => List.new()
+    }
+    let format = match serialization.member(r, "requested_output_format") {
+        Some(serialization.VInt(x)) => x
+        _ => 0
+    }
+    let category = match serialization.member(r, "test_category") {
+        Some(serialization.VInt(x)) => x
+        _ => 0
+    }
+    // the runner first asks which tests are known to fail: none (an empty FailureSet)
+    if bytes.eq(mtype, "conformance.FailureSet".bytes()) { return response(PROTOBUF_PAYLOAD, List.new()) }
+    if !bytes.eq(mtype, "protobuf_test_messages.proto3.TestAllTypesProto3".bytes()) && !bytes.eq(mtype, "protobuf_test_messages.proto2.TestAllTypesProto2".bytes()) {
+        return response(SKIPPED, "this message type is not supported".bytes())
+    }
+    let name = utf8.lossy(mtype)
+    let mut opt = protojson.options()
+    opt.ignore_unknown = category == 3
+    let mut variant: List[u8] = List.new()
+    let mut payload: List[u8] = List.new()
+    match serialization.member(r, "payload") {
+        Some(serialization.VMap(one)) => {
+            if one.len() == 1 {
+                variant = one[0].key
+                match serialization.member(one[0].value, "value") {
+                    Some(serialization.VBytes(x)) => { payload = x }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    let mut parsed: Result[serialization.Value, serialization.Error] = Err(serialization.error("no payload"))
+    if bytes.eq(variant, "protobuf_payload".bytes()) {
+        parsed = proto.decode_value_ex(s.reg, s.extra, name.copy(), payload)
+    } else if bytes.eq(variant, "json_payload".bytes()) {
+        parsed = protojson.decode_value(s.reg, s.extra, name.copy(), payload, opt)
+    } else {
+        return response(SKIPPED, "this input format is not supported".bytes())
+    }
+    let v = match parsed {
+        Ok(x) => x
+        Err(e) => { return response(PARSE_ERROR, serialization.error_text(e)) }
+    }
+    if format == 1 {
+        return match proto.encode_value_ex(s.reg, s.extra, name, v) {
+            Ok(b) => response(PROTOBUF_PAYLOAD, b)
+            Err(e) => response(SERIALIZE_ERROR, serialization.error_text(e))
+        }
+    }
+    if format == 2 {
+        return match protojson.encode_value(s.reg, s.extra, name, v, opt) {
+            Ok(b) => response(JSON_PAYLOAD, b)
+            Err(e) => response(SERIALIZE_ERROR, serialization.error_text(e))
+        }
+    }
+    response(SKIPPED, "this output format is not supported".bytes())
+}
+
+/// The schema of the two test messages and of the well-known types, from the descriptors.
+pub fn schema() -> reflect.Loaded {
+    let mut reg = proto.registry()
+    let mut ex = proto.extra()
+    reflect.add_well_known(inout reg, inout ex).unwrap()
+    reflect.add_file(inout reg, inout ex, unhex(DESC3)).unwrap()
+    reflect.add_file(inout reg, inout ex, unhex(DESC2)).unwrap()
+    reflect.Loaded(reg, ex)
+}
+

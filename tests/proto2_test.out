@@ -1,0 +1,53 @@
+required, missing: Err: id: a required field is missing
+required, zero: 0800
+required, missing, without the Extra: 
+required, not given to the encoder: Err: id: a required field is missing
+default: level reads 5, name null
+default, written back: 0801
+default, zero: 08011800
+default, five: 0801
+default_value: true true
+closed, known: kind 2
+closed, unknown: kind null, unknown_fields 2007
+closed, unknown, written back: 08012007
+open (no Extra): kind 7
+closed, repeated: kinds a list of 3, loose a list of 1, unknown_fields 280728093008
+closed, repeated, written back: 08012a030102023001280728093008
+closed, map: by_name a map of 1, unknown_fields 3a050a01621009
+closed, oneof, written back: 08016a01785809
+closed, oneof as JSON: {"id":1,"textPick":"x"}
+groups: g a map of 1, gs a list of 2, unknown_fields 53080954
+groups, written back: 0801430803444b08014c4b4c6308076453080954
+groups as JSON: {"id":1,"g":{"a":3},"gs":[{"a":1},{}],"groupPick":{"a":7}}
+two encodings of a group are merged: 080143080344
+a group field as a length-delimited field is unknown: 080142020803
+a group that ends with another number: Err: an end-group tag that does not match
+a group that does not end: Err: a group that is not closed
+a group cut short inside a field: Err: a group that is not closed
+JSON without the required field: true
+JSON to the wire: 08002002430801444b4c63080264
+and back: {"id":0,"kind":"TWO","g":{"a":1},"gs":[{}],"groupPick":{"a":2}}
+the derived Line is the hand-built one: true
+Line: 0a0208001308011002141b08031c20022a020102
+round trip: true
+as JSON: {"from":{"x":0},"via":{"x":1,"y":2},"more":[{"x":3}],"style":"DASHED","styles":["SOLID","DASHED"]}
+without `from`: from: a required field is missing
+`from` without its x: from.x: a required field is missing
+encoding without `from`: Err: from: a required field is missing
+unknown styles: style None, styles [1, 2], 4 unknown bytes
+written back: 0a0208002a02010220092809
+TestAllTypesProto2: 127 fields (59 singular with presence, 14 packed, 35 repeated unpacked, 3 groups, 2 extensions), 1 oneof with 9 members
+absent: optional_int32 null, default_int32 null
+declared default of field 241: -123456789
+declared default of field 242: -9123456789123456789
+declared default of field 243: 2123456789
+declared default of field 251: 8999999488.0
+declared default of field 252: 7e22
+declared default of field 253: true
+declared default of field 254: Rosebud
+declared default of field 255: 6a6f73687561
+optional_nested_enum: protobuf_test_messages.proto2.TestAllTypesProto2.NestedEnum, closed true, 4 values
+TestAllRequiredTypesProto2, empty: Err: required_int32: a required field is missing
+as JSON: {"data":{"groupInt32":42},"[protobuf_test_messages.proto2.extension_int32]":7}
+written back: cb0cd00c2acc0cc00707a80109
+loaded without the files it imports: true

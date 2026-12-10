@@ -3,6 +3,17 @@
 eider-proto's versions (semver). Before 1.0 the MAJOR.MINOR is the Eider toolchain's it goes
 with (`eider` in eider.toml), the PATCH its own.
 
+## 0.10.2
+
+Additions (eider-lang#32). Nothing that built with 0.10.1 changes: the types, the wire output and every recorded test output are as they were.
+
+- **`proto/protojson`**: ProtoJSON, written and read, for generated messages, records that derive `Schema` and schemas from descriptors: `marshal` / `unmarshal[T]`, `encode` / `decode[T]` (and `_with` an `Options`: `emit_defaults`, `proto_names`, `enum_numbers`, `ignore_unknown`, `max_depth`), `encode_value` / `decode_value`, `from_wire` / `to_wire`. JSON names (both forms read), 64-bit integers as strings, base64 (standard and URL-safe read), enum names and numbers, `NaN` and the infinities, defaults left out, `null`, oneofs, maps of every key type, and the well-known types: `Timestamp`, `Duration`, `FieldMask`, the wrappers, `Struct`, `Value`, `ListValue`, `NullValue`, `Empty`, and `Any` through the registry. The JSON reader and writer are the module's own: no new dependency.
+- **`proto.Extra`**: what a schema says beyond `Registry` (whose `Field` and `Message` keep their shape): `EnumType`, `FieldExtra`, `extra()`, `enum_type(...).value(...)`, `Extra.add_enum`, `set_enum`, `set_json_name`, `require`, `set_default`, `field`, `enum_of`, `find_enum`; `default_value`, `json_name`, `key_of`, `text_of`. `encode_ex`, `decode_ex`, `encode_value_ex` and `decode_value_ex` take one.
+- **proto2**, for the fields an `Extra` describes: `required` (a message without the field is an `Err`, decoding and encoding), closed enums (a number that is not a value stays in `unknown_fields`: the element of a repeated field, the whole entry of a map), declared defaults. Groups are a field kind of the registry: `proto.GROUP`, `Message.group_field`, `repeated_group`; an unknown group is kept as before.
+- **`@[proto(...)]`**: `required`, `json = "name"`, `enum_type = "pkg.Enum"`, and `kind = "group"` for a message field; `proto.add_extra[T]` and `proto.add_enum_type[E]` read them.
+- **`proto/reflect`**: registries and `Extra`s from serialized `FileDescriptorProto`s, proto2 and proto3: `extra_of(descs)` for a generated module, `add_file`, `add_extra`, `load`, `add_well_known`. Extensions are fields named `[pkg.name]`.
+- **Conformance**: the official `conformance_test_runner` (protobuf v29.3, `--enforce_recommended`, no failure list) passes 2675 of 2675 binary and JSON tests for the proto3 and proto2 test messages against `examples/conformance/testee.ei` (`tests/runner.sh`); its requests and the accepted responses are recorded and replayed by `examples/conformance/tests/replay_test`. `tests/conformance.sh` also has protobuf-go's `protojson` read Eider's JSON and Eider read its JSON, on the 1555 valid inputs. Tests: `tests/protojson_test`, `tests/proto2_test`.
+
 ## 0.10.1
 
 Additions, and one decoder fix (eider-lang#32). Nothing that built with 0.10.0 changes.
